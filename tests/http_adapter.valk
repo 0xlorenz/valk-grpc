@@ -175,6 +175,37 @@ fn fast_adapter_handler(req: http.Request) http.Response {
     return g.handle_http(req)
 }
 
+fn fast_adapter_direct_handler(req: &http.RequestView, res: http.ResponseWriter) {
+    let g = fast_adapter_grpc ?? <{
+        let srv = grpc.GrpcServer.new()
+        srv.register_unary_into("/demo.Fast/Ping", fn(ctx: grpc.CallContext, req: &[u8], out: ByteBuffer) void !grpc.GrpcError {
+            out.write("pong:")
+            out.write(req)
+        })
+        fast_adapter_grpc = srv
+        return srv
+    }
+    g.handle_http_direct(req, res)
+}
+
+test "GrpcServer.handle_http_direct sends a plain reply with only the status trailer" {
+    let port: u16 = 29554
+    let srv = http.Server.new("127.0.0.1", port, fast_adapter_direct_handler)
+    srv.http2 = true
+    co srv.start(1)
+    time.sleep_ms(80)
+    defer srv.shutdown(2000)
+
+    let client = grpc.GrpcClient.connect("127.0.0.1:%{port}") ! panic("connect failed: %{E}")
+    defer client.close()
+
+    let r = client.unary("/demo.Fast/Ping", "abc") ! panic("fast ping failed: %{E}")
+    // The client took the OK status from the trailers; nothing else was sent in them
+    assert(r.body == "pong:abc")
+    assert(r.trailers.length == 0)
+    assert(r.headers.length == 0)
+}
+
 test "GrpcServer.handle_http zero-copy unary_into fast path without interceptors" {
     let port: u16 = 29552
     let srv = http.Server.new("127.0.0.1", port, fast_adapter_handler)

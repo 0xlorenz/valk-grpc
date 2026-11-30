@@ -468,21 +468,32 @@ class RegisteredMethod {
         if request.method != "POST" : return http.Response.empty(405)
         let content_type = request.header("content-type") !? ""
         if !content_type.starts_with("application/grpc") : return http.Response.empty(415)
-        let call = UnaryCall {
-            path: request.path
-            body: request.body
-            encoding: request.header("grpc-encoding") !? ""
-            timeout: request.header("grpc-timeout") !? ""
-            http_request: request
-        }
+        let call = unary_http_call(request)
         let reply = this.call_unary(&call)
         return unary_http_response(&reply)
     }
 
     /// The direct-handler form of `handle_http`, for a `valk.http` handler that gets a
-    /// `&http.RequestView` and an `http.ResponseWriter`.
+    /// `&http.RequestView` and an `http.ResponseWriter`: the reply goes straight to the
+    /// writer, without a `Response`.
     + fn handle_http_direct(request: &http.RequestView, response: http.ResponseWriter) {
-        response.send_response(this.handle_http(request.to_request()))
+        if !request.method.equals("POST") {
+            response.send_status(405)
+            return
+        }
+        let content_type = request.header_view("content-type") !? ""
+        if !content_type.starts_with("application/grpc") {
+            response.send_status(415)
+            return
+        }
+        // The call context keeps the request, to read its headers when a handler asks
+        let call = unary_http_call(request.to_request())
+        let reply = this.call_unary(&call)
+        if reply.is_plain() {
+            response.send(reply.body, 200, "application/grpc", null, grpc_ok_trailers)
+            return
+        }
+        response.send(reply.body, 200, "application/grpc", http_headers(reply.headers()), http_headers(reply.trailers()))
     }
 
     fn build_unary_chain(base: UnaryHandler) UnaryHandler {
@@ -506,6 +517,26 @@ class RegisteredMethod {
         }
         return chain
     }
+}
+
+// The trailers of a successful reply that sets none of its own
+global grpc_ok_trailers: http.Headers (http.Headers { "grpc-status" => "0" })
+
+fn unary_http_call(request: http.Request) UnaryCall {
+    return UnaryCall {
+        path: request.path
+        body: request.body
+        encoding: request.header("grpc-encoding") !? ""
+        timeout: request.header("grpc-timeout") !? ""
+        http_request: request
+    }
+}
+
+fn http_headers(metadata: Metadata) ?http.Headers {
+    if metadata.length == 0 : return null
+    let result = http.Headers.new()
+    each metadata as value, key : result.append(key, value)
+    return result
 }
 
 fn unary_error(error: GrpcError, ctx: ?CallContext, accept_encoding: String ("")) UnaryReply {

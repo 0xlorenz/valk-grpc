@@ -220,6 +220,13 @@ use valk.time
         return result
     }
 
+    // Nothing to send but the body and an OK status
+    fn is_plain() bool {
+        if this.status != .ok || this.compression != .identity || this.accept_encoding.bytes > 0 : return false
+        let ctx = this.context ?! return true
+        return !isset(ctx._response_headers) && !isset(ctx._response_trailers)
+    }
+
     fn status_text() String {
         if this.status == .ok : return "0"
         return this.status.to(i32).to_string()
