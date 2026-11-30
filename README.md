@@ -109,6 +109,31 @@ let client = grpc.GrpcClient.connect("https://127.0.0.1:50051", grpc.ClientOptio
 }) ! panic(E.to_string())
 ```
 
+### Behind an HTTP server
+
+Unary RPCs can share the port of a `valk.http.Server` with regular routes, instead of
+`srv.start()`. Use `handle_http` in a regular handler or `handle_http_direct` in a direct
+handler:
+
+```valk
+fn handler(req: &http.RequestView, res: http.ResponseWriter) {
+    if req.path.starts_with("/demo.Greeter/") {
+        grpc_server.handle_http_direct(req, res)
+        return
+    }
+    res.send("ok")
+}
+```
+
+Both wrap `call_unary`, which uses no HTTP library. To serve from another HTTP/2 or HTTP/3
+server, fill a `grpc.UnaryCall` from its request and send the `grpc.UnaryReply`:
+
+```valk
+let call = grpc.UnaryCall { path: path, body: body, encoding: grpc_encoding, timeout: grpc_timeout }
+let reply = grpc_server.call_unary(&call)
+// 200 with content type application/grpc: reply.headers(), reply.body, then reply.trailers()
+```
+
 ## Development
 
 - `make lint` checks sources with `--lint --deny-warnings`

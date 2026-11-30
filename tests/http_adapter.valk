@@ -37,14 +37,20 @@ fn http_adapter_handler(req: http.Request) http.Response {
     return g.handle_http(req)
 }
 
-test "GrpcServer.handle_http serves unary gRPC alongside regular HTTP on valk.http.Server" {
-    let port: u16 = 29551
-    let srv = http.Server.new("127.0.0.1", port, http_adapter_handler)
-    srv.http2 = true
-    co srv.start(1)
-    time.sleep_ms(80)
-    defer srv.shutdown(2000)
+fn http_adapter_direct_handler(req: &http.RequestView, res: http.ResponseWriter) {
+    if req.path.equals("/health") {
+        res.send("ok")
+        return
+    }
+    let g = http_adapter_grpc ?? <{
+        let created = make_http_adapter_grpc()
+        http_adapter_grpc = created
+        return created
+    }
+    g.handle_http_direct(req, res)
+}
 
+fn check_http_adapter(port: u16) {
     // Regular HTTP endpoint on same listener
     let health = http.get("http://127.0.0.1:%{port}/health") ! panic("health failed")
     assert(health.status == 200 && health.body == "ok")
@@ -90,6 +96,68 @@ test "GrpcServer.handle_http serves unary gRPC alongside regular HTTP on valk.ht
     let r3 = client.unary("/demo.Echo/Fast", "slice") ! panic("fast unary failed: %{E}")
     assert(r3.body == "fast:slice")
     assert((r3.headers.get("x-intercepted") ?? "") == "yes")
+}
+
+test "GrpcServer.handle_http serves unary gRPC alongside regular HTTP on valk.http.Server" {
+    let port: u16 = 29551
+    let srv = http.Server.new("127.0.0.1", port, http_adapter_handler)
+    srv.http2 = true
+    co srv.start(1)
+    time.sleep_ms(80)
+    defer srv.shutdown(2000)
+    check_http_adapter(port)
+}
+
+test "GrpcServer.handle_http_direct serves unary gRPC from a direct handler" {
+    let port: u16 = 29553
+    let srv = http.Server.new("127.0.0.1", port, http_adapter_direct_handler)
+    srv.http2 = true
+    co srv.start(1)
+    time.sleep_ms(80)
+    defer srv.shutdown(2000)
+    check_http_adapter(port)
+}
+
+test "GrpcServer.call_unary runs a unary call without an HTTP server" {
+    let srv = make_http_adapter_grpc()
+    let md = grpc.Metadata.new()
+    md.set("x-tag", "beta")
+    let call = grpc.UnaryCall {
+        path: "/demo.Echo/Say"
+        body: grpc.encode_frame("hello") !!
+        authority: "example.test"
+        metadata: md
+    }
+    let reply = srv.call_unary(&call)
+    assert(reply.status == .ok)
+    let message, _ = (grpc.decode_frame(reply.body) !!) ?! panic("reply has no message")
+    assert(message == "echo:hello")
+    assert((reply.headers().get("x-intercepted") ?? "") == "yes")
+    assert((reply.headers().get("x-tag-echo") ?? "") == "beta")
+    assert((reply.trailers().get("grpc-status") ?? "") == "0")
+    assert((reply.trailers().get("x-tail") ?? "") == "done")
+
+    // A failed call has no body and carries the status in the trailers
+    let bad = grpc.UnaryCall { path: "/demo.Echo/Say", body: grpc.encode_frame("boom") !! }
+    let failed = srv.call_unary(&bad)
+    assert(failed.status == .invalid_argument && failed.message == "bad input")
+    assert(failed.body == "")
+    assert((failed.trailers().get("grpc-status") ?? "") == "3")
+    assert((failed.trailers().get("grpc-message") ?? "") == "bad input")
+
+    // A compressed answer names its encoding when the client accepts it
+    let zip = grpc.UnaryCall { path: "/demo.Echo/Say", body: grpc.encode_frame("zip") !!, accept_encoding: "identity,gzip" }
+    let zipped = srv.call_unary(&zip)
+    assert(zipped.compression == .gzip)
+    assert((zipped.headers().get("grpc-encoding") ?? "") == "gzip")
+
+    // An unknown method and a refused encoding
+    let missing = grpc.UnaryCall { path: "/demo.Echo/Missing" }
+    assert(srv.call_unary(&missing).status == .unimplemented)
+    let odd = grpc.UnaryCall { path: "/demo.Echo/Say", encoding: "br" }
+    let refused = srv.call_unary(&odd)
+    assert(refused.status == .unimplemented)
+    assert((refused.headers().get("grpc-accept-encoding") ?? "") == "identity,gzip")
 }
 
 global fast_adapter_grpc: ?grpc.GrpcServer (null)

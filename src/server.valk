@@ -324,82 +324,86 @@ class RegisteredMethod {
         }
     }
 
-    /// Handles a unary gRPC request received through `valk.http.Server`, sharing its
-    /// HTTP/2 listener alongside regular HTTP/WebSocket routes.
+    /// Runs one unary call and returns what to answer: the gRPC part of serving a unary RPC,
+    /// without any HTTP library.
     ///
-    /// Applies standard gRPC framing, compression, metadata, deadlines, unary interceptors,
-    /// and status/trailer encoding. Streaming RPCs require `GrpcServer.start()`.
-    + fn handle_http(req: http.Request) http.Response {
-        if req.method != "POST" : return http.Response.empty(405)
-        let content_type = req.header("content-type") !? ""
-        if !content_type.starts_with("application/grpc") : return http.Response.empty(415)
-
-        let reg = this.methods.get(req.path) !? null
+    /// Applies gRPC framing, compression, deadlines, unary interceptors and status encoding.
+    /// `handle_http` wraps it for `valk.http`; another HTTP/2 or HTTP/3 server fills a
+    /// `UnaryCall` from its own request and sends the `UnaryReply`. Streaming RPCs require
+    /// `GrpcServer.start()`.
+    + fn call_unary(call: local &UnaryCall) UnaryReply {
+        let reg = this.methods.get(call.path) !? null
         if !isset(reg) {
-            return grpc_http_error(err(.unimplemented, "Unknown method %{req.path}"), null, this.enable_gzip, false)
+            return unary_error(err(.unimplemented, "Unknown method %{call.path}"), null)
         }
         if reg.kind != .unary {
-            return grpc_http_error(err(.unimplemented, "Streaming RPCs require GrpcServer.start()"), null, this.enable_gzip, false)
+            return unary_error(err(.unimplemented, "Streaming RPCs require GrpcServer.start()"), null)
         }
 
+        let accepted = this.enable_gzip ? "identity,gzip" : "identity"
         let req_comp = Compression.identity
-        let grpc_encoding = req.header("grpc-encoding") !? ""
-        if grpc_encoding.bytes > 0 {
-            req_comp = compression_from_name(grpc_encoding) ! {
-                return grpc_http_error(E, null, this.enable_gzip, true)
+        if call.encoding.bytes > 0 {
+            req_comp = compression_from_name(call.encoding) ! {
+                return unary_error(E, null, accepted)
             }
             if req_comp == .gzip && !this.enable_gzip {
-                return grpc_http_error(err(.unimplemented, "gzip compression disabled on server"), null, this.enable_gzip, true)
+                return unary_error(err(.unimplemented, "gzip compression disabled on server"), null, accepted)
             }
         }
 
         let deadline_ms: uint = 0
-        let grpc_timeout = req.header("grpc-timeout") !? ""
-        if grpc_timeout.bytes > 0 {
-            let ms = parse_timeout_ms(grpc_timeout) ! {
-                return grpc_http_error(E, null, this.enable_gzip, false)
+        if call.timeout.bytes > 0 {
+            let ms = parse_timeout_ms(call.timeout) ! {
+                return unary_error(E, null)
             }
             deadline_ms = time.mono_ms() + ms
         }
 
         let ctx = CallContext {
-            method: req.path
+            method: call.path
             deadline_ms: deadline_ms
-            _http_req: req
+            _authority: call.authority
+            _peer_address: call.peer_address
+            _metadata: call.metadata
+            _http_req: call.http_request
+        }
+        if call.accept_encoding.bytes > 0 {
+            ctx._client_accepts_gzip = accepts_gzip(call.accept_encoding)
+            ctx._gzip_checked = true
         }
 
         if ctx.is_expired() {
-            return grpc_http_error(err(.deadline_exceeded, "RPC deadline exceeded"), ctx, this.enable_gzip, false)
+            return unary_error(err(.deadline_exceeded, "RPC deadline exceeded"), ctx)
         }
 
         // Decode request frame without copying uncompressed bytes when possible
-        let body = req.body
+        let body = call.body
         let req_slice: &[u8] = body.view(0, 0)
         if body.bytes > 0 {
             if body.bytes < 5 {
-                return grpc_http_error(err(.internal, "Truncated gRPC request message"), ctx, this.enable_gzip, false)
+                return unary_error(err(.internal, "Truncated gRPC request message"), ctx)
             }
             let flag = body[0]
             if flag != 0 && flag != 1 {
-                return grpc_http_error(err(.internal, "Invalid gRPC compressed flag: %{flag}"), ctx, this.enable_gzip, false)
+                return unary_error(err(.internal, "Invalid gRPC compressed flag: %{flag}"), ctx)
             }
             let msg_len = u32.read_big_endian(body.view(1, 4)).to(uint)
             if this.max_recv_message_size > 0 && msg_len > this.max_recv_message_size {
-                return grpc_http_error(err(.resource_exhausted, "Received message size %{msg_len} exceeds limit %{this.max_recv_message_size}"), ctx, this.enable_gzip, false)
+                return unary_error(err(.resource_exhausted, "Received message size %{msg_len} exceeds limit %{this.max_recv_message_size}"), ctx)
             }
             if body.bytes - 5 < msg_len {
-                return grpc_http_error(err(.internal, "Truncated gRPC request message"), ctx, this.enable_gzip, false)
+                return unary_error(err(.internal, "Truncated gRPC request message"), ctx)
             }
             if 5 + msg_len < body.bytes {
-                return grpc_http_error(err(.internal, "Unexpected extra message in unary gRPC request"), ctx, this.enable_gzip, false)
+                return unary_error(err(.internal, "Unexpected extra message in unary gRPC request"), ctx)
             }
             if flag == 0 {
                 req_slice = body.view(5, msg_len)
             } else {
                 let decoded = decode_frame(body, req_comp, this.max_recv_message_size) ! {
-                    return grpc_http_error(E, ctx, this.enable_gzip, false)
+                    return unary_error(E, ctx)
                 }
-                let pair = decoded ?! return grpc_http_error(err(.internal, "Truncated gRPC request message"), ctx, this.enable_gzip, false)
+                let pair = decoded ?! return unary_error(err(.internal, "Truncated gRPC request message"), ctx)
                 let payload, _ = pair
                 req_slice = payload
             }
@@ -413,23 +417,23 @@ class RegisteredMethod {
             out.write_byte(0)
             out.write_u32_be(0)
             into_handler(ctx, req_slice, out) ! {
-                return grpc_http_error(E, ctx, this.enable_gzip, false)
+                return unary_error(E, ctx)
             }
             if ctx.is_expired() {
-                return grpc_http_error(err(.deadline_exceeded, "RPC deadline exceeded"), ctx, this.enable_gzip, false)
+                return unary_error(err(.deadline_exceeded, "RPC deadline exceeded"), ctx)
             }
             let payload_len = out.length - 5
             if this.max_send_message_size > 0 && payload_len > this.max_send_message_size {
-                return grpc_http_error(err(.resource_exhausted, "Outgoing message size %{payload_len} exceeds limit %{this.max_send_message_size}"), ctx, this.enable_gzip, false)
+                return unary_error(err(.resource_exhausted, "Outgoing message size %{payload_len} exceeds limit %{this.max_send_message_size}"), ctx)
             }
             if ctx.compression == .gzip && ctx.client_accepts_gzip {
                 resp_comp = .gzip
                 frame = encode_frame(out.view(5, payload_len), .gzip, this.max_send_message_size) ! {
-                    return grpc_http_error(E, ctx, this.enable_gzip, false)
+                    return unary_error(E, ctx)
                 }
             } else {
                 if payload_len > 0xffffffff {
-                    return grpc_http_error(err(.resource_exhausted, "Message length exceeds 32-bit gRPC frame limit"), ctx, this.enable_gzip, false)
+                    return unary_error(err(.resource_exhausted, "Message length exceeds 32-bit gRPC frame limit"), ctx)
                 }
                 u32.write_big_endian(payload_len.to(u32), out.view(1, 4))
                 frame = out.into_string()
@@ -440,43 +444,45 @@ class RegisteredMethod {
                 base = wrap_unary_into(into_handler)
             }
             let handler = base ?! {
-                return grpc_http_error(err(.unimplemented, "Missing unary handler"), ctx, this.enable_gzip, false)
+                return unary_error(err(.unimplemented, "Missing unary handler"), ctx)
             }
             let chain = this.build_unary_chain(handler)
             let resp_bytes = chain(ctx, req_slice.to_string()) ! {
-                return grpc_http_error(E, ctx, this.enable_gzip, false)
+                return unary_error(E, ctx)
             }
             if ctx.is_expired() {
-                return grpc_http_error(err(.deadline_exceeded, "RPC deadline exceeded"), ctx, this.enable_gzip, false)
+                return unary_error(err(.deadline_exceeded, "RPC deadline exceeded"), ctx)
             }
             if ctx.compression == .gzip && ctx.client_accepts_gzip : resp_comp = .gzip
             frame = encode_frame(resp_bytes, resp_comp, this.max_send_message_size) ! {
-                return grpc_http_error(E, ctx, this.enable_gzip, false)
+                return unary_error(E, ctx)
             }
         }
 
-        let res = http.Response.new(frame, 200, "application/grpc")
-        if resp_comp != .identity {
-            res.set_header("grpc-encoding", compression_name(resp_comp))
+        return UnaryReply { body: frame, compression: resp_comp, context: ctx }
+    }
+
+    /// Handles a unary gRPC request received through `valk.http.Server`, sharing its
+    /// HTTP/2 listener alongside regular HTTP/WebSocket routes; see `call_unary`.
+    + fn handle_http(request: http.Request) http.Response {
+        if request.method != "POST" : return http.Response.empty(405)
+        let content_type = request.header("content-type") !? ""
+        if !content_type.starts_with("application/grpc") : return http.Response.empty(415)
+        let call = UnaryCall {
+            path: request.path
+            body: request.body
+            encoding: request.header("grpc-encoding") !? ""
+            timeout: request.header("grpc-timeout") !? ""
+            http_request: request
         }
-        let resp_hdrs = ctx._response_headers
-        if isset(resp_hdrs) {
-            each resp_hdrs as val, key {
-                if is_valid_metadata_key(key) && !is_reserved_transport_header(key) {
-                    res.add_header(key, val)
-                }
-            }
-        }
-        res.set_trailer("grpc-status", "0")
-        let resp_trls = ctx._response_trailers
-        if isset(resp_trls) {
-            each resp_trls as val, key {
-                if is_valid_metadata_key(key) && !is_reserved_transport_header(key) {
-                    res.add_trailer(key, val)
-                }
-            }
-        }
-        return res
+        let reply = this.call_unary(&call)
+        return unary_http_response(&reply)
+    }
+
+    /// The direct-handler form of `handle_http`, for a `valk.http` handler that gets a
+    /// `&http.RequestView` and an `http.ResponseWriter`.
+    + fn handle_http_direct(request: &http.RequestView, response: http.ResponseWriter) {
+        response.send_response(this.handle_http(request.to_request()))
     }
 
     fn build_unary_chain(base: UnaryHandler) UnaryHandler {
@@ -502,36 +508,34 @@ class RegisteredMethod {
     }
 }
 
-fn grpc_http_error(error: GrpcError, ctx: ?CallContext, enable_gzip: bool, include_accept_encoding: bool) http.Response {
-    let res = http.Response.new("", 200, "application/grpc")
-    if include_accept_encoding {
-        res.set_header("grpc-accept-encoding", enable_gzip ? "identity,gzip" : "identity")
+fn unary_error(error: GrpcError, ctx: ?CallContext, accept_encoding: String ("")) UnaryReply {
+    return UnaryReply {
+        status: error.code
+        message: error.message
+        details: error.details
+        accept_encoding: accept_encoding
+        context: ctx
     }
-    if isset(ctx) {
-        let resp_hdrs = ctx._response_headers
-        if isset(resp_hdrs) {
-            each resp_hdrs as val, key {
-                if is_valid_metadata_key(key) && !is_reserved_transport_header(key) {
-                    res.add_header(key, val)
-                }
-            }
+}
+
+fn unary_http_response(reply: local &UnaryReply) http.Response {
+    let res = http.Response.new(reply.body, 200, "application/grpc")
+    if reply.compression != .identity : res.set_header("grpc-encoding", compression_name(reply.compression))
+    if reply.accept_encoding.bytes > 0 : res.set_header("grpc-accept-encoding", reply.accept_encoding)
+    let ctx = reply.context
+    let headers = isset(ctx) ? ctx._response_headers : null
+    if isset(headers) {
+        each headers as val, key {
+            if is_user_metadata_key(key) : res.add_header(key, val)
         }
     }
-    res.set_trailer("grpc-status", error.code.to(i32).to_string())
-    if error.message.bytes > 0 {
-        res.set_trailer("grpc-message", percent_encode(error.message))
-    }
-    if error.details.bytes > 0 {
-        res.set_trailer("grpc-status-details-bin", crypto.base64_encode(error.details))
-    }
-    if isset(ctx) {
-        let resp_trls = ctx._response_trailers
-        if isset(resp_trls) {
-            each resp_trls as val, key {
-                if is_valid_metadata_key(key) && !is_reserved_transport_header(key) {
-                    res.add_trailer(key, val)
-                }
-            }
+    res.set_trailer("grpc-status", reply.status_text())
+    if reply.message.bytes > 0 : res.set_trailer("grpc-message", percent_encode(reply.message))
+    if reply.details.bytes > 0 : res.set_trailer("grpc-status-details-bin", crypto.base64_encode(reply.details))
+    let trailers = isset(ctx) ? ctx._response_trailers : null
+    if isset(trailers) {
+        each trailers as val, key {
+            if is_user_metadata_key(key) : res.add_trailer(key, val)
         }
     }
     return res

@@ -1,3 +1,4 @@
+use valk.crypto
 use valk.http
 use valk.time
 
@@ -150,6 +151,89 @@ use valk.time
     /// Sets an outgoing response trailer.
     + fn set_trailer(key: String, value: String) {
         this.response_trailers.set(key, value)
+    }
+}
+
+/// One unary gRPC call as an HTTP/2 or HTTP/3 server received it; the input of
+/// `GrpcServer.call_unary`.
+///
+/// Fill it from the request of any HTTP library. The server must have checked that the
+/// method is `POST` and the content type starts with `application/grpc`.
++ struct UnaryCall {
+    /// The request path, such as `/pkg.Service/Method`.
+    + path: String
+    /// The request body: one length-prefixed gRPC message, or empty.
+    + body: String ("")
+    /// The `grpc-encoding` request header; empty when absent.
+    + encoding: String ("")
+    /// The `grpc-timeout` request header; empty when absent.
+    + timeout: String ("")
+    /// The `grpc-accept-encoding` request header; empty when absent.
+    + accept_encoding: String ("")
+    /// The `:authority` (or `Host`) of the request, for `CallContext.authority`.
+    + authority: String ("")
+    /// The client's address, for `CallContext.peer_address`.
+    + peer_address: String ("")
+    /// The other request headers, for `CallContext.metadata`.
+    + metadata: ?Metadata (null)
+    // Set by `handle_http`: the context reads the three values above from it on first use
+    http_request: ?http.Request (null)
+}
+
+/// The answer to a unary call; the output of `GrpcServer.call_unary`.
+///
+/// Send it as a `200` response with content type `application/grpc`: `headers()` as
+/// response headers, `body` as the body and `trailers()` as trailers.
++ struct UnaryReply {
+    /// The framed response message; empty when the call failed.
+    + body: String ("")
+    /// The status of the call; `ok` when it succeeded.
+    + status: StatusCode (.ok)
+    /// The error message of a failed call.
+    + message: String ("")
+    /// The binary error details of a failed call.
+    + details: String ("")
+    /// The compression of `body`.
+    + compression: Compression (.identity)
+    // The `grpc-accept-encoding` to answer with, after a refused `grpc-encoding`
+    accept_encoding: String ("")
+    context: ?CallContext (null)
+
+    /// Returns the response headers to send before the body.
+    + fn headers() Metadata {
+        let result = Metadata.new()
+        if this.compression != .identity : result.set("grpc-encoding", compression_name(this.compression))
+        if this.accept_encoding.bytes > 0 : result.set("grpc-accept-encoding", this.accept_encoding)
+        let ctx = this.context
+        if isset(ctx) : append_user_metadata(ctx._response_headers, result)
+        return result
+    }
+
+    /// Returns the trailers to send after the body: the gRPC status and what the handler set.
+    + fn trailers() Metadata {
+        let result = Metadata.new()
+        result.set("grpc-status", this.status_text())
+        if this.message.bytes > 0 : result.set("grpc-message", percent_encode(this.message))
+        if this.details.bytes > 0 : result.set("grpc-status-details-bin", crypto.base64_encode(this.details))
+        let ctx = this.context
+        if isset(ctx) : append_user_metadata(ctx._response_trailers, result)
+        return result
+    }
+
+    fn status_text() String {
+        if this.status == .ok : return "0"
+        return this.status.to(i32).to_string()
+    }
+}
+
+fn is_user_metadata_key(key: String) bool {
+    return is_valid_metadata_key(key) && !is_reserved_transport_header(key)
+}
+
+fn append_user_metadata(from: ?Metadata, to: Metadata) {
+    if !isset(from) : return
+    each from as val, key {
+        if is_user_metadata_key(key) : to.append(key, val)
     }
 }
 
