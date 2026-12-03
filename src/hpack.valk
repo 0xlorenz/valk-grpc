@@ -208,6 +208,40 @@ fn hpack_read_str(data: local &[u8], pos: uint, limit: uint) (String, uint) !Grp
 }
 
 fn hpack_static_lookup(name: String, value: String) (uint, uint) {
+    // O(1) fast paths for standard gRPC HTTP/2 headers
+    if name.bytes > 0 {
+        let c0 = name[0]
+        if c0 == ':' {
+            if name == ":status" {
+                if value == "200" : return (8, 8)
+                if value == "400" : return (8, 12)
+                if value == "404" : return (8, 13)
+                if value == "500" : return (8, 14)
+                return (8, 0)
+            }
+            if name == ":method" {
+                if value == "POST" : return (2, 3)
+                if value == "GET" : return (2, 2)
+                return (2, 0)
+            }
+            if name == ":path" {
+                if value == "/" : return (4, 4)
+                return (4, 0)
+            }
+            if name == ":scheme" {
+                if value == "http" : return (6, 6)
+                if value == "https" : return (6, 7)
+                return (6, 0)
+            }
+            if name == ":authority" : return (1, 0)
+            return (0, 0)
+        }
+        if name == "content-type" : return (31, 0)
+        if name == "user-agent" : return (58, 0)
+        if name == "authorization" : return (23, 0)
+        if name == "te" || name.starts_with("grpc-") : return (0, 0)
+    }
+
     let name_idx: uint = 0
     let i: uint = 0
     while i < 61 {
@@ -321,23 +355,116 @@ class HpackDecoder {
 }
 
 class HpackEncoder {
-    fn encode(fields: Array[HeaderField]) String {
-        let out = ByteBuffer.new(128)
+    entries: Array[HeaderField] (.{})
+    size: uint (0)
+    capacity: uint (4096)
+    max_capacity: uint (4096)
+    use_dynamic_table: bool (true)
+    pending_size_update: bool (false)
+    pending_min_update: bool (false)
+    min_pending_capacity: uint (0)
+
+    fn set_max_table_size(limit: uint) {
+        this.max_capacity = limit
+        let target = limit > 4096 ? 4096 : limit
+        if !this.use_dynamic_table : target = 0
+        if target == this.capacity : return
+        if target < this.capacity {
+            this.capacity = target
+            this.evict(target)
+            if !this.pending_min_update || target < this.min_pending_capacity {
+                this.min_pending_capacity = target
+                this.pending_min_update = true
+            }
+            this.pending_size_update = true
+        } else {
+            this.capacity = target
+            this.pending_size_update = true
+        }
+    }
+
+    fn evict(limit: uint) {
+        while this.size > limit && this.entries.length > 0 {
+            let last = this.entries.get(this.entries.length - 1) ! break
+            this.size -= last.entry_size()
+            this.entries.remove(this.entries.length - 1)
+        }
+    }
+
+    fn insert(field: HeaderField) {
+        let esz = field.entry_size()
+        if esz > this.capacity {
+            this.evict(0)
+            return
+        }
+        this.evict(this.capacity - esz)
+        this.entries.prepend(field)
+        this.size += esz
+    }
+
+    fn lookup_dynamic(name: String, value: String) (uint, uint) {
+        let name_idx: uint = 0
+        let i: uint = 0
+        while i < this.entries.length {
+            let e = this.entries.get(i) ! break
+            if e.name == name {
+                if name_idx == 0 : name_idx = 62 + i
+                if e.value == value : return (name_idx, 62 + i)
+            }
+            i++
+        }
+        return (name_idx, 0)
+    }
+
+    fn encode_into(fields: Array[HeaderField], out: ByteBuffer) {
+        if this.pending_size_update {
+            if this.pending_min_update && this.min_pending_capacity < this.capacity {
+                hpack_write_int(out, this.min_pending_capacity, 5, 0x20)
+            }
+            hpack_write_int(out, this.capacity, 5, 0x20)
+            this.pending_size_update = false
+            this.pending_min_update = false
+        }
         each fields as field {
             let name_idx, exact_idx = hpack_static_lookup(field.name, field.value)
             if exact_idx != 0 && !field.never_index {
                 hpack_write_int(out, exact_idx, 7, 0x80)
                 continue
             }
-            let prefix_flag: u8 = field.never_index ? 0x10 : 0x00
-            hpack_write_int(out, name_idx, 4, prefix_flag)
-            if name_idx == 0 {
-                hpack_write_int(out, field.name.bytes, 7, 0)
-                out.write(field.name)
+            if this.use_dynamic_table && this.entries.length > 0 && !field.never_index {
+                let d_name_idx, d_exact_idx = this.lookup_dynamic(field.name, field.value)
+                if d_exact_idx != 0 {
+                    hpack_write_int(out, d_exact_idx, 7, 0x80)
+                    continue
+                }
+                if name_idx == 0 && d_name_idx != 0 : name_idx = d_name_idx
             }
-            hpack_write_int(out, field.value.bytes, 7, 0)
-            out.write(field.value)
+            let can_index = this.use_dynamic_table && !field.never_index && this.capacity > 0 && field.entry_size() <= this.capacity
+            if can_index {
+                hpack_write_int(out, name_idx, 6, 0x40)
+                if name_idx == 0 {
+                    hpack_write_int(out, field.name.bytes, 7, 0)
+                    if field.name.bytes > 0 : out.write(field.name)
+                }
+                hpack_write_int(out, field.value.bytes, 7, 0)
+                if field.value.bytes > 0 : out.write(field.value)
+                this.insert(field)
+            } else {
+                let prefix_flag: u8 = field.never_index ? 0x10 : 0x00
+                hpack_write_int(out, name_idx, 4, prefix_flag)
+                if name_idx == 0 {
+                    hpack_write_int(out, field.name.bytes, 7, 0)
+                    if field.name.bytes > 0 : out.write(field.name)
+                }
+                hpack_write_int(out, field.value.bytes, 7, 0)
+                if field.value.bytes > 0 : out.write(field.value)
+            }
         }
+    }
+
+    fn encode(fields: Array[HeaderField]) String {
+        let out = ByteBuffer.new(128)
+        this.encode_into(fields, out)
         return out.into_string()
     }
 }

@@ -29,9 +29,19 @@ use valk.time
         this.get_metadata().set(key, value)
     }
 
+    /// Appends a metadata header entry on this call without replacing existing values.
+    + fn append_header(key: String, value: String) {
+        this.get_metadata().append(key, value)
+    }
+
     /// Sets a binary (`-bin`) metadata header entry on this call.
     + fn set_bin_header(key: String, data: local &[u8]) {
         this.get_metadata().set_bin(key, data)
+    }
+
+    /// Appends a binary (`-bin`) metadata header entry on this call.
+    + fn append_bin_header(key: String, data: local &[u8]) {
+        this.get_metadata().append_bin(key, data)
     }
 }
 
@@ -148,9 +158,29 @@ use valk.time
         this.response_headers.set(key, value)
     }
 
+    /// Appends an outgoing initial response header without replacing existing values.
+    + fn append_header(key: String, value: String) {
+        this.response_headers.append(key, value)
+    }
+
+    /// Sets a binary (`-bin`) outgoing initial response header.
+    + fn set_bin_header(key: String, data: local &[u8]) {
+        this.response_headers.set_bin(key, data)
+    }
+
     /// Sets an outgoing response trailer.
     + fn set_trailer(key: String, value: String) {
         this.response_trailers.set(key, value)
+    }
+
+    /// Appends an outgoing response trailer without replacing existing values.
+    + fn append_trailer(key: String, value: String) {
+        this.response_trailers.append(key, value)
+    }
+
+    /// Sets a binary (`-bin`) outgoing response trailer.
+    + fn set_bin_trailer(key: String, data: local &[u8]) {
+        this.response_trailers.set_bin(key, data)
     }
 }
 
@@ -240,7 +270,7 @@ fn is_user_metadata_key(key: String) bool {
 fn append_user_metadata(from: ?Metadata, to: Metadata) {
     if !isset(from) : return
     each from as val, key {
-        if is_user_metadata_key(key) : to.append(key, val)
+        if is_user_metadata_key(key) && is_valid_metadata_value(val) : to.append(key, val)
     }
 }
 
@@ -264,3 +294,15 @@ fn append_user_metadata(from: ?Metadata, to: Metadata) {
 
 /// Server middleware wrapping streaming RPC execution.
 + type StreamInterceptor (fn(ServerStream, BidiStreamHandler)(void !GrpcError))
+
+/// Client unary invoker passed to `ClientUnaryInterceptor`.
++ type ClientUnaryInvoker (fn(String, local &[u8], ?CallOptions)(UnaryResponse !GrpcError))
+
+/// Client middleware wrapping unary RPC calls.
++ type ClientUnaryInterceptor (fn(String, local &[u8], ?CallOptions, ClientUnaryInvoker)(UnaryResponse !GrpcError))
+
+/// Client stream invoker passed to `ClientStreamInterceptor`.
++ type ClientStreamInvoker (fn(String, ?CallOptions)(ClientStream !GrpcError))
+
+/// Client middleware wrapping streaming RPC calls.
++ type ClientStreamInterceptor (fn(String, ?CallOptions, ClientStreamInvoker)(ClientStream !GrpcError))

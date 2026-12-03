@@ -1,3 +1,13 @@
+/// Typed result of a unary `valk-protobuf` gRPC client call, including response headers and trailers.
++ class TypedUnaryResponse[Res] {
+    /// Decoded response message.
+    + message: Res
+    /// Initial response metadata received from the server.
+    + headers: Metadata (.{})
+    /// Trailing response metadata received from the server.
+    + trailers: Metadata (.{})
+}
+
 /// Encodes any `valk-protobuf` message (`T` with `to_proto_bytes() String`) to wire bytes.
 + fn encode_proto[T](msg: T) String {
     return msg.to_proto_bytes()

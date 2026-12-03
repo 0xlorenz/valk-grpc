@@ -35,38 +35,107 @@ use valk.compress
     return false
 }
 
+/// Encodes `payload` into a 5-byte length-prefixed gRPC message frame written directly
+/// into `out`, returning the number of bytes written.
+///
+/// Format: `[compressed: u8][length: u32 big-endian][bytes...]`.
+/// Throws `StatusCode.resource_exhausted` when the payload exceeds `max_size`.
++ fn encode_frame_into(payload: local &[u8], out: ByteBuffer, compression: Compression (.identity), max_size: uint (DEFAULT_MAX_MESSAGE_SIZE)) uint !GrpcError {
+    if max_size > 0 && payload.length > max_size {
+        throw err(.resource_exhausted, "Outgoing message size %{payload.length} exceeds limit %{max_size}")
+    }
+    if compression == .identity {
+        if payload.length > 0xffffffff {
+            throw err(.resource_exhausted, "Message length exceeds 32-bit gRPC frame limit")
+        }
+        out.reserve(5 + payload.length)
+        out.write_byte(0)
+        out.write_u32_be(payload.length.to(u32))
+        if payload.length > 0 : out.write(payload)
+        return 5 + payload.length
+    }
+    let start_len = out.length
+    out.reserve(5 + 64)
+    out.write_byte(1)
+    out.write_u32_be(0)
+    let comp_len = compress.gzip_into(payload, out) ! {
+        out.truncate(start_len)
+        throw err(.internal, "Failed to gzip gRPC message")
+    }
+    if max_size > 0 && comp_len > max_size {
+        out.truncate(start_len)
+        throw err(.resource_exhausted, "Compressed message size %{comp_len} exceeds limit %{max_size}")
+    }
+    if comp_len > 0xffffffff {
+        out.truncate(start_len)
+        throw err(.resource_exhausted, "Message length exceeds 32-bit gRPC frame limit")
+    }
+    u32.write_big_endian(comp_len.to(u32), out.view(start_len + 1, 4))
+    return 5 + comp_len
+}
+
 /// Encodes `payload` into a 5-byte length-prefixed gRPC message frame.
 ///
 /// Format: `[compressed: u8][length: u32 big-endian][bytes...]`.
 /// Throws `StatusCode.resource_exhausted` when the payload exceeds `max_size`.
 + fn encode_frame(payload: local &[u8], compression: Compression (.identity), max_size: uint (DEFAULT_MAX_MESSAGE_SIZE)) String !GrpcError {
-    if max_size > 0 && payload.length > max_size {
-        throw err(.resource_exhausted, "Outgoing message size %{payload.length} exceeds limit %{max_size}")
-    }
-    let compressed_flag: u8 = 0
-    let body_bytes = ""
-    let use_compressed = false
-    if compression == .gzip {
-        body_bytes = compress.gzip(payload)
-        compressed_flag = 1
-        use_compressed = true
-        if max_size > 0 && body_bytes.bytes > max_size {
-            throw err(.resource_exhausted, "Compressed message size %{body_bytes.bytes} exceeds limit %{max_size}")
-        }
-    }
-    let body_len = use_compressed ? body_bytes.bytes : payload.length
-    if body_len > 0xffffffff {
-        throw err(.resource_exhausted, "Message length exceeds 32-bit gRPC frame limit")
-    }
-    let out = ByteBuffer.new(5 + body_len)
-    out.write_byte(compressed_flag)
-    out.write_u32_be(body_len.to(u32))
-    if use_compressed {
-        if body_bytes.bytes > 0 : out.write(body_bytes)
-    } else {
-        if payload.length > 0 : out.write(payload)
-    }
+    let cap: uint = compression == .identity ? (5 + payload.length) : 64
+    let out = ByteBuffer.new(cap)
+    encode_frame_into(payload, out, compression, max_size) !>
     return out.into_string()
+}
+
+/// Zero-copy view of one complete length-prefixed gRPC message frame in `data`.
+///
+/// Returns `(raw_payload_slice, is_compressed, bytes_consumed)` or `null` if `data` does
+/// not yet contain a complete frame. Does not decompress compressed payloads.
++ fn decode_frame_view(data: &[u8], max_size: uint (DEFAULT_MAX_MESSAGE_SIZE)) ?(&[u8], bool, uint) !GrpcError {
+    if data.length < 5 : return null
+    let flag = data[0]
+    if flag != 0 && flag != 1 {
+        throw err(.internal, "Invalid gRPC compressed flag: %{flag}")
+    }
+    let msg_len = u32.read_big_endian(data.view(1, 4)).to(uint)
+    if max_size > 0 && msg_len > max_size {
+        throw err(.resource_exhausted, "Received message size %{msg_len} exceeds limit %{max_size}")
+    }
+    if data.length - 5 < msg_len : return null
+    return (data.view(5, msg_len), flag == 1, 5 + msg_len)
+}
+
+/// Decodes one complete length-prefixed gRPC message from `data` directly into `out`.
+///
+/// Returns the number of bytes consumed from `data`, or `null` if `data` does not yet
+/// contain a complete frame.
++ fn decode_frame_into(data: local &[u8], out: ByteBuffer, compression: Compression (.identity), max_size: uint (DEFAULT_MAX_MESSAGE_SIZE)) ?uint !GrpcError {
+    if data.length < 5 : return null
+    let flag = data[0]
+    if flag != 0 && flag != 1 {
+        throw err(.internal, "Invalid gRPC compressed flag: %{flag}")
+    }
+    let msg_len = u32.read_big_endian(data.view(1, 4)).to(uint)
+    if max_size > 0 && msg_len > max_size {
+        throw err(.resource_exhausted, "Received message size %{msg_len} exceeds limit %{max_size}")
+    }
+    if data.length - 5 < msg_len : return null
+
+    let raw = data.view(5, msg_len)
+    if flag == 0 {
+        if raw.length > 0 : out.write(raw)
+        return 5 + msg_len
+    }
+    if compression == .identity {
+        throw err(.internal, "Received compressed gRPC frame without grpc-encoding")
+    }
+    let start_len = out.length
+    compress.gunzip_into(raw, out, max_size) ! {
+        out.truncate(start_len)
+        if E == .too_large {
+            throw err(.resource_exhausted, "Decompressed message exceeds limit %{max_size}")
+        }
+        throw err(.internal, "Failed to gunzip gRPC message")
+    }
+    return 5 + msg_len
 }
 
 /// Decodes one complete length-prefixed gRPC message from `data`.
@@ -114,13 +183,51 @@ use valk.compress
         }
     }
 
+    /// Number of undecoded bytes currently buffered.
+    + get buffered_bytes: uint {
+        return this.buf.length
+    }
+
     /// Appends raw HTTP/2 DATA bytes into the decoder buffer.
     + fn push(chunk: local &[u8]) {
         if chunk.length > 0 : this.buf.write(chunk)
     }
 
+    /// Validates the pending 5-byte gRPC frame header if at least 5 bytes are buffered,
+    /// rejecting invalid compression flags or oversized frame lengths immediately.
+    + fn validate_header() !GrpcError {
+        if this.buf.length < 5 : return
+        let view = this.buf.view()
+        let flag = view[0]
+        if flag != 0 && flag != 1 {
+            throw err(.internal, "Invalid gRPC compressed flag: %{flag}")
+        }
+        let msg_len = u32.read_big_endian(view.view(1, 4)).to(uint)
+        if this.max_size > 0 && msg_len > this.max_size {
+            throw err(.resource_exhausted, "Received message size %{msg_len} exceeds limit %{this.max_size}")
+        }
+        if flag == 1 && this.compression == .identity {
+            throw err(.internal, "Received compressed gRPC frame without grpc-encoding")
+        }
+    }
+
+    /// Returns how many additional bytes are needed to finish the next pending frame.
+    fn pending_needed() uint {
+        if this.buf.length < 5 : return 5 - this.buf.length
+        let msg_len = u32.read_big_endian(this.buf.view(1, 4)).to(uint)
+        let total = 5 + msg_len
+        if total > this.buf.length : return total - this.buf.length
+        return 0
+    }
+
     /// Extracts the next complete message, or returns `null` if more bytes are needed.
     + fn next() ?String !GrpcError {
+        let pair = (this.next_consumed() !>) ?! return null
+        let msg, _ = pair
+        return msg
+    }
+
+    fn next_consumed() ?(String, uint) !GrpcError {
         let decoded = decode_frame(this.buf.view(), this.compression, this.max_size) !>
         let pair = decoded ?! return null
         let msg, consumed = pair
@@ -128,7 +235,31 @@ use valk.compress
         if this.buf.length == 0 && this.buf.size > 65_536 {
             this.buf.shrink_capacity(4096)
         }
-        return msg
+        return (msg, consumed)
+    }
+
+    /// Decodes the next complete message directly into `out`, returning `true` if a message
+    /// was decoded or `false` if more bytes are needed.
+    + fn next_into(out: ByteBuffer) bool !GrpcError {
+        let consumed = this.next_into_consumed(out) !>
+        return isset(consumed)
+    }
+
+    fn next_into_consumed(out: ByteBuffer) ?uint !GrpcError {
+        let consumed = (decode_frame_into(this.buf.view(), out, this.compression, this.max_size) !>) ?! return null
+        this.buf.clear_until(consumed)
+        if this.buf.length == 0 && this.buf.size > 65_536 {
+            this.buf.shrink_capacity(4096)
+        }
+        return consumed
+    }
+
+    /// Clears all buffered bytes for reuse.
+    + fn reset() {
+        this.buf.clear()
+        if this.buf.size > 65_536 {
+            this.buf.shrink_capacity(4096)
+        }
     }
 
     /// Returns true if buffered undecoded bytes remain (indicates truncation at EOF).

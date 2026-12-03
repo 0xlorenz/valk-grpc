@@ -1,0 +1,260 @@
+use valk.sync
+
+/// Serving status values defined by the standard `grpc.health.v1.HealthCheckResponse.ServingStatus` enum.
++ enum HealthStatus: i32 {
+    unknown (0)
+    serving (1)
+    not_serving (2)
+    service_unknown (3)
+}
+
+extend HealthStatus {
+    /// Returns the canonical uppercase proto enum name (e.g. `"SERVING"`).
+    + fn status_name() String {
+        return match this : String {
+            .unknown => "UNKNOWN"
+            .serving => "SERVING"
+            .not_serving => "NOT_SERVING"
+            .service_unknown => "SERVICE_UNKNOWN"
+        }
+    }
+}
+
+fn health_status_from_int(v: i32) HealthStatus {
+    return match v : HealthStatus {
+        0 => .unknown
+        1 => .serving
+        2 => .not_serving
+        3 => .service_unknown
+        default => .unknown
+    }
+}
+
+fn pb_write_varint(out: ByteBuffer, value: u64) {
+    let v = value
+    while v >= 0x80 {
+        out.write_byte(((v & 0x7f) | 0x80).to(u8))
+        v = v >> 7
+    }
+    out.write_byte(v.to(u8))
+}
+
+fn pb_read_varint(data: local &[u8], pos: uint) (u64, uint) !GrpcError {
+    let result: u64 = 0
+    let shift: uint = 0
+    let i = pos
+    while i < data.length {
+        let b = data[i].to(u64)
+        i++
+        if shift >= 64 || (shift == 63 && b > 1) {
+            throw err(.invalid_argument, "Protobuf varint overflow")
+        }
+        result |= (b & 0x7f) << shift.to(u64)
+        if (b & 0x80) == 0 : return (result, i)
+        shift += 7
+    }
+    throw err(.invalid_argument, "Truncated protobuf varint")
+}
+
+fn pb_skip_field(data: local &[u8], pos: uint, wire_type: u64) uint !GrpcError {
+    if wire_type == 0 {
+        let _, next = pb_read_varint(data, pos) !>
+        return next
+    }
+    if wire_type == 1 {
+        if data.length - pos < 8 : throw err(.invalid_argument, "Truncated 64-bit protobuf field")
+        return pos + 8
+    }
+    if wire_type == 2 {
+        let len_u64, next = pb_read_varint(data, pos) !>
+        if len_u64 > (data.length - next).to(u64) {
+            throw err(.invalid_argument, "Truncated length-delimited protobuf field")
+        }
+        return next + len_u64.to(uint)
+    }
+    if wire_type == 5 {
+        if data.length - pos < 4 : throw err(.invalid_argument, "Truncated 32-bit protobuf field")
+        return pos + 4
+    }
+    throw err(.invalid_argument, "Unsupported protobuf wire type: %{wire_type}")
+}
+
+/// Encodes a `grpc.health.v1.HealthCheckRequest` protobuf message for `service`.
++ fn encode_health_check_request(service: String ("")) String {
+    if service.bytes == 0 : return ""
+    let out = ByteBuffer.new(service.bytes + 10)
+    out.write_byte(0x0A) // field 1, wire type 2 (length-delimited)
+    pb_write_varint(out, service.bytes.to(u64))
+    out.write(service)
+    return out.into_string()
+}
+
+/// Decodes a `grpc.health.v1.HealthCheckRequest` protobuf message, returning its `service` name.
++ fn decode_health_check_request(data: local &[u8]) String !GrpcError {
+    let service = ""
+    let pos: uint = 0
+    while pos < data.length {
+        let tag, next = pb_read_varint(data, pos) !>
+        pos = next
+        let field_num = tag >> 3
+        let wire_type = tag & 0x07
+        if field_num == 1 && wire_type == 2 {
+            let len_u64, after_len = pb_read_varint(data, pos) !>
+            if len_u64 > (data.length - after_len).to(u64) {
+                throw err(.invalid_argument, "Truncated HealthCheckRequest.service")
+            }
+            let len = len_u64.to(uint)
+            service = data.view(after_len, len).to_string()
+            pos = after_len + len
+        } else {
+            pos = pb_skip_field(data, pos, wire_type) !>
+        }
+    }
+    return service
+}
+
+/// Encodes a `grpc.health.v1.HealthCheckResponse` protobuf message for `status`.
++ fn encode_health_check_response(status: HealthStatus) String {
+    let code = status.to(i32)
+    if code == 0 : return ""
+    let out = ByteBuffer.new(8)
+    out.write_byte(0x08) // field 1, wire type 0 (varint)
+    pb_write_varint(out, code.to(u64))
+    return out.into_string()
+}
+
+/// Decodes a `grpc.health.v1.HealthCheckResponse` protobuf message, returning its `HealthStatus`.
++ fn decode_health_check_response(data: local &[u8]) HealthStatus !GrpcError {
+    let status = HealthStatus.unknown
+    let pos: uint = 0
+    while pos < data.length {
+        let tag, next = pb_read_varint(data, pos) !>
+        pos = next
+        let field_num = tag >> 3
+        let wire_type = tag & 0x07
+        if field_num == 1 && wire_type == 0 {
+            let v, after_v = pb_read_varint(data, pos) !>
+            status = health_status_from_int(v.to(i32))
+            pos = after_v
+        } else {
+            pos = pb_skip_field(data, pos, wire_type) !>
+        }
+    }
+    return status
+}
+
+class HealthWatcher {
+    service: String
+    waker: sync.Waker
+}
+
+/// Built-in implementation of the standard gRPC Health Checking protocol (`grpc.health.v1.Health`).
+///
+/// Supports both unary `Check` and server-streaming `Watch` with zero external dependencies,
+/// compatible with Kubernetes gRPC health probes and load balancers.
++ class HealthService {
+    - statuses: Map[HealthStatus] (.{})
+    - watchers: Array[HealthWatcher] (.{})
+
+    /// Creates a new `HealthService`. When `initial_serving` is true (default), sets the
+    /// overall server health (`""`) to `HealthStatus.serving`.
+    + static fn new(initial_serving: bool (true)) SELF {
+        let svc = SELF {}
+        if initial_serving : svc.statuses.set("", .serving)
+        return svc
+    }
+
+    /// Sets the serving status for `service` (use `""` for overall server health) and notifies
+    /// any active `Watch` streams for that service.
+    + fn set_serving_status(service: String, status: HealthStatus) {
+        this.statuses.set(service, status)
+        this.notify_watchers(service)
+    }
+
+    /// Removes `service` from the health map so `Check` returns `NOT_FOUND` and `Watch`
+    /// streams emit `HealthStatus.service_unknown`.
+    + fn clear_serving_status(service: String) {
+        this.statuses.remove(service)
+        this.notify_watchers(service)
+    }
+
+    /// Returns the registered serving status for `service`, or `null` if unknown.
+    + fn get_serving_status(service: String) ?HealthStatus {
+        return this.statuses.get(service) !? null
+    }
+
+    /// Marks all registered services as `HealthStatus.not_serving` and notifies all watchers.
+    + fn shutdown() {
+        let keys = Array[String].new(this.statuses.length)
+        each this.statuses as _, name : keys.append(name)
+        each keys as name {
+            this.statuses.set(name, .not_serving)
+        }
+        each this.watchers as w {
+            w.waker.wake()
+        }
+    }
+
+    /// Registers `/grpc.health.v1.Health/Check` and `/grpc.health.v1.Health/Watch` on `server`.
+    + fn register(server: GrpcServer) {
+        let self = this
+        server.register_unary("/grpc.health.v1.Health/Check", fn(ctx: CallContext, req: String) String !GrpcError {
+            let _ = ctx
+            let service = decode_health_check_request(req) !>
+            let status = self.statuses.get(service) ! {
+                throw err(.not_found, "Unknown health service '%{service}'")
+            }
+            return encode_health_check_response(status)
+        })
+        server.register_server_stream("/grpc.health.v1.Health/Watch", fn(ctx: CallContext, req: String, stream: ServerStream) void !GrpcError {
+            let service = decode_health_check_request(req) !>
+            let waker = sync.Waker.new() ! throw err(.internal, "Failed to allocate health watcher waker")
+            let watcher = HealthWatcher { service: service, waker: waker }
+            self.watchers.append(watcher)
+            stream.set_cancel_waker(waker)
+            defer {
+                stream.set_cancel_waker(null)
+                self.remove_watcher(watcher)
+            }
+
+            let last_sent = self.statuses.get(service) !? HealthStatus.service_unknown
+            stream.send(encode_health_check_response(last_sent)) !>
+
+            while !stream.is_cancelled() {
+                if ctx.is_expired() : throw err(.deadline_exceeded, "RPC deadline exceeded")
+                if ctx.deadline_ms > 0 {
+                    let rem = ctx.remaining_ms()
+                    if rem == 0 : throw err(.deadline_exceeded, "RPC deadline exceeded")
+                    waker.wait(rem)
+                } else {
+                    waker.wait(0)
+                }
+                if stream.is_cancelled() : return
+                if ctx.is_expired() : throw err(.deadline_exceeded, "RPC deadline exceeded")
+                let current = self.statuses.get(service) !? HealthStatus.service_unknown
+                if current != last_sent {
+                    stream.send(encode_health_check_response(current)) !>
+                    last_sent = current
+                }
+            }
+        })
+    }
+
+    fn notify_watchers(service: String) {
+        each this.watchers as w {
+            if w.service == service : w.waker.wake()
+        }
+    }
+
+    fn remove_watcher(target: HealthWatcher) {
+        let i = this.watchers.length
+        while i > 0 {
+            i--
+            let w = this.watchers.get(i) ! continue
+            if w == target {
+                this.watchers.remove(i)
+                return
+            }
+        }
+    }
+}

@@ -104,7 +104,15 @@ use valk.crypto
     + fn get_bin(key: String) ?String !GrpcError {
         let k = normalize_bin_key(key)
         let raw = this.get(k) ?! return null
-        return decode_bin_header(raw) !>
+        if raw.contains(",") {
+            let parts = raw.split(",")
+            each parts as part {
+                let trimmed = part.trim()
+                if trimmed.bytes > 0 : return decode_bin_header(trimmed) !>
+            }
+            return null
+        }
+        return decode_bin_header(raw.trim()) !>
     }
 
     /// Returns all decoded binary values for a `-bin` key.
@@ -154,6 +162,37 @@ fn decode_bin_header(raw: String) String !GrpcError {
     return true
 }
 
+/// Returns true if `value` is a safe HTTP/2 metadata header value (no NUL, CR, LF,
+/// or non-printable control characters).
++ fn is_valid_metadata_value(value: local &[u8]) bool {
+    let i: uint = 0
+    while i < value.length {
+        let c = value[i]
+        if c == 0 || c == '\r' || c == '\n' || (c < 0x20 && c != '\t') || c == 0x7F {
+            return false
+        }
+        i++
+    }
+    return true
+}
+
+/// Returns true if `content_type` is a valid gRPC content-type (`application/grpc`,
+/// `application/grpc+...`, or `application/grpc;...`).
++ fn is_valid_grpc_content_type(content_type: local &[u8]) bool {
+    let prefix = "application/grpc"
+    if content_type.length < prefix.bytes : return false
+    let i: uint = 0
+    while i < prefix.bytes {
+        let c = content_type[i]
+        if c >= 'A' && c <= 'Z' : c += 32
+        if c != prefix[i] : return false
+        i++
+    }
+    if content_type.length == prefix.bytes : return true
+    let next = content_type[prefix.bytes]
+    return next == '+' || next == ';'
+}
+
 /// Returns true if `key` is a gRPC/HTTP2 transport-reserved header not exposed as user metadata.
 fn is_reserved_transport_header(key: String) bool {
     return key.starts_with(":") || key == "content-type" || key == "te"
@@ -163,13 +202,13 @@ fn is_reserved_transport_header(key: String) bool {
         || key == "content-length" || key == "user-agent"
 }
 
-/// Percent-encodes a `grpc-message` header value per the gRPC HTTP/2 specification.
-/// Characters outside printable ASCII (0x20..=0x7E) and `%` are encoded as `%XX`.
-+ fn percent_encode(msg: String) String {
-    let out = ByteBuffer.new(msg.bytes)
+/// Percent-encodes `msg` into `out` per the gRPC HTTP/2 `grpc-message` specification
+/// and returns the number of bytes written.
++ fn percent_encode_into(msg: local &[u8], out: ByteBuffer) uint {
+    let start = out.length
     let hex = "0123456789ABCDEF"
     let i: uint = 0
-    while i < msg.bytes {
+    while i < msg.length {
         let b = msg[i]
         if b < 0x20 || b > 0x7E || b == '%' {
             out.write_byte('%')
@@ -180,17 +219,36 @@ fn is_reserved_transport_header(key: String) bool {
         }
         i++
     }
+    return out.length - start
+}
+
+/// Percent-encodes a `grpc-message` header value per the gRPC HTTP/2 specification.
+/// Characters outside printable ASCII (0x20..=0x7E) and `%` are encoded as `%XX`.
++ fn percent_encode(msg: String) String {
+    let needs_encode = false
+    let i: uint = 0
+    while i < msg.bytes {
+        let b = msg[i]
+        if b < 0x20 || b > 0x7E || b == '%' {
+            needs_encode = true
+            break
+        }
+        i++
+    }
+    if !needs_encode : return msg
+    let out = ByteBuffer.new(msg.bytes + 16)
+    percent_encode_into(msg, out)
     return out.into_string()
 }
 
-/// Percent-decodes a `grpc-message` header value per the gRPC HTTP/2 specification.
-+ fn percent_decode(encoded: String) String {
-    if !encoded.contains("%") : return encoded
-    let out = ByteBuffer.new(encoded.bytes)
+/// Percent-decodes `encoded` into `out` per the gRPC HTTP/2 `grpc-message` specification
+/// and returns the number of bytes written.
++ fn percent_decode_into(encoded: local &[u8], out: ByteBuffer) uint {
+    let start = out.length
     let i: uint = 0
-    while i < encoded.bytes {
+    while i < encoded.length {
         let b = encoded[i]
-        if b == '%' && i + 2 < encoded.bytes && encoded[i + 1].is_hex() && encoded[i + 2].is_hex() {
+        if b == '%' && i + 2 < encoded.length && encoded[i + 1].is_hex() && encoded[i + 2].is_hex() {
             let hi = encoded[i + 1].hex_byte_to_hex_value()
             let lo = encoded[i + 2].hex_byte_to_hex_value()
             out.write_byte(((hi << 4) | lo).to(u8))
@@ -200,6 +258,14 @@ fn is_reserved_transport_header(key: String) bool {
             i++
         }
     }
+    return out.length - start
+}
+
+/// Percent-decodes a `grpc-message` header value per the gRPC HTTP/2 specification.
++ fn percent_decode(encoded: String) String {
+    if !encoded.contains("%") : return encoded
+    let out = ByteBuffer.new(encoded.bytes)
+    percent_decode_into(encoded, out)
     return out.into_string()
 }
 

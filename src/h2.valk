@@ -4,8 +4,10 @@ use valk.net
 
 value H2_PREFACE ("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
 value H2_DEFAULT_MAX_FRAME_SIZE (16_384)
+value H2_MAX_FRAME_SIZE_LIMIT (0xffffff)
 value H2_DEFAULT_WINDOW (65_535)
 value H2_TARGET_WINDOW (262_144)
+value H2_TARGET_CONN_WINDOW (1_048_576)
 
 value H2_DATA (0)
 value H2_HEADERS (1)
@@ -28,10 +30,12 @@ value H2_ERR_NO_ERROR (0)
 value H2_ERR_PROTOCOL (1)
 value H2_ERR_INTERNAL (2)
 value H2_ERR_FLOW_CONTROL (3)
+value H2_ERR_STREAM_CLOSED (5)
 value H2_ERR_FRAME_SIZE (6)
 value H2_ERR_REFUSED_STREAM (7)
 value H2_ERR_CANCEL (8)
 value H2_ERR_COMPRESSION (9)
+value H2_ERR_ENHANCE_YOUR_CALM (11)
 
 extern fn SSL_CTX_set_alpn_select_cb(ctx: ptr, callback: fnptr(ptr, *ptr, *u8, ptr, u32, ?ptr)(i32), arg: ?ptr) void;
 
@@ -58,6 +62,26 @@ fn enable_h2_server_alpn(ctx: atomic net.SslServerContext) {
     SSL_CTX_set_alpn_select_cb(ctx.ctx.@cast(ptr), grpc_h2_alpn_select, null)
 }
 
+fn h2_fragment_bounds(kind: u8, flags: u8, payload: local &[u8]) (uint, uint) !GrpcError {
+    let start: uint = 0
+    let end = payload.length
+    if kind != H2_DATA && kind != H2_HEADERS && kind != H2_PUSH_PROMISE {
+        return (0, end)
+    }
+    if (flags & H2_FLAG_PADDED) != 0 {
+        if end == 0 : throw err(.internal, "Invalid padded HTTP/2 frame")
+        let pad = payload[0].to(uint)
+        if pad >= end : throw err(.internal, "HTTP/2 padding exceeds payload")
+        start = 1
+        end -= pad
+    }
+    let prefix: uint = 0
+    if kind == H2_HEADERS && (flags & H2_FLAG_PRIORITY) != 0 : prefix = 5
+    if kind == H2_PUSH_PROMISE : prefix = 4
+    if prefix > end - start : throw err(.internal, "HTTP/2 frame header truncated")
+    return (start + prefix, end - start - prefix)
+}
+
 class H2Frame {
     kind: u8
     flags: u8 (0)
@@ -65,23 +89,8 @@ class H2Frame {
     payload: String ("")
 
     fn fragment() String !GrpcError {
-        let start: uint = 0
-        let end = this.payload.bytes
-        if this.kind != H2_DATA && this.kind != H2_HEADERS && this.kind != H2_PUSH_PROMISE {
-            return this.payload
-        }
-        if (this.flags & H2_FLAG_PADDED) != 0 {
-            if end == 0 : throw err(.internal, "Invalid padded HTTP/2 frame")
-            let pad = this.payload[0].to(uint)
-            if pad >= end : throw err(.internal, "HTTP/2 padding exceeds payload")
-            start = 1
-            end -= pad
-        }
-        let prefix: uint = 0
-        if this.kind == H2_HEADERS && (this.flags & H2_FLAG_PRIORITY) != 0 : prefix = 5
-        if this.kind == H2_PUSH_PROMISE : prefix = 4
-        if prefix > end - start : throw err(.internal, "HTTP/2 frame header truncated")
-        return this.payload.range(start + prefix, end - start - prefix)
+        let offset, len = h2_fragment_bounds(this.kind, this.flags, this.payload) !>
+        return this.payload.range(offset, len)
     }
 }
 
@@ -103,8 +112,10 @@ class H2Settings {
                 | (payload[pos + 4].to(u32) << 8)
                 | payload[pos + 5].to(u32)
             if id == 1 : this.header_table_size = val
-            else if id == 2 : this.enable_push = val != 0
-            else if id == 3 : this.max_concurrent_streams = val
+            else if id == 2 {
+                if val > 1 : throw err(.internal, "Invalid HTTP/2 SETTINGS_ENABLE_PUSH value")
+                this.enable_push = val != 0
+            } else if id == 3 : this.max_concurrent_streams = val
             else if id == 4 {
                 if val > 0x7fffffff : throw err(.internal, "HTTP/2 INITIAL_WINDOW_SIZE overflow")
                 this.initial_window_size = val
@@ -122,6 +133,41 @@ class H2HeaderAssembler {
     end_stream: bool (false)
     buf: ByteBuffer (.new(0))
     max_size: uint (65_536)
+
+    fn accept_and_decode(decoder: HpackDecoder, kind: u8, flags: u8, stream: u32, payload: local &[u8]) ?Array[HeaderField] !GrpcError {
+        if this.stream != 0 {
+            if kind != H2_CONTINUATION || stream != this.stream {
+                throw err(.internal, "Expected HTTP/2 CONTINUATION frame")
+            }
+        } else {
+            if kind == H2_CONTINUATION : throw err(.internal, "Unexpected HTTP/2 CONTINUATION frame")
+            if kind != H2_HEADERS : return null
+            if stream == 0 : throw err(.internal, "HTTP/2 HEADERS on stream 0")
+            this.end_stream = (flags & H2_FLAG_END_STREAM) != 0
+            if (flags & H2_FLAG_END_HEADERS) != 0 {
+                let off, flen = h2_fragment_bounds(kind, flags, payload) !>
+                if flen > this.max_size : throw err(.resource_exhausted, "HTTP/2 header block too large")
+                return decoder.decode(payload.view(off, flen)) !>
+            }
+            this.stream = stream
+            this.buf.clear()
+        }
+        let off, flen = h2_fragment_bounds(kind, flags, payload) !>
+        if this.buf.length > this.max_size || flen > this.max_size - this.buf.length {
+            throw err(.resource_exhausted, "HTTP/2 header block too large")
+        }
+        if flen > 0 : this.buf.write(payload.view(off, flen))
+        if (flags & H2_FLAG_END_HEADERS) == 0 : return null
+        let fields = decoder.decode(this.buf.view()) ! {
+            this.buf.clear()
+            this.stream = 0
+            throw E
+        }
+        this.buf.clear()
+        if this.buf.size > 65_536 : this.buf.shrink_capacity(4096)
+        this.stream = 0
+        return fields
+    }
 
     fn accept(frame: H2Frame) ?String !GrpcError {
         if this.stream != 0 {
@@ -203,15 +249,46 @@ fn h2_encode_goaway(out: ByteBuffer, last_stream: u32, code: u32) {
 
 fn h2_encode_ping(out: ByteBuffer, payload: local &[u8], ack: bool) {
     h2_write_frame_header(out, 8, H2_PING, ack ? H2_FLAG_ACK : 0, 0)
-    out.write(payload.view(0, 8))
+    let take = payload.length < 8 ? payload.length : 8
+    if take > 0 : out.write(payload.view(0, take))
+    let pad = 8 - take
+    while pad > 0 {
+        out.write_byte(0)
+        pad--
+    }
 }
 
 fn h2_encode_settings_ack(out: ByteBuffer) {
     h2_write_frame_header(out, 0, H2_SETTINGS, H2_FLAG_ACK, 0)
 }
 
-fn h2_encode_initial_settings(out: ByteBuffer, max_streams: u32, window_size: u32, max_frame_size: u32, is_client: bool) {
-    let count: uint = is_client ? 3 : 3
+fn h2_clamp_frame_size(max_frame_size: u32) u32 {
+    if max_frame_size < H2_DEFAULT_MAX_FRAME_SIZE : return H2_DEFAULT_MAX_FRAME_SIZE
+    if max_frame_size > H2_MAX_FRAME_SIZE_LIMIT : return H2_MAX_FRAME_SIZE_LIMIT
+    return max_frame_size
+}
+
+fn h2_clamp_window_size(window_size: u32) u32 {
+    if window_size == 0 : return H2_DEFAULT_WINDOW
+    if window_size > 0x7fffffff : return 0x7fffffff
+    return window_size
+}
+
+fn h2_encode_initial_settings(
+    out: ByteBuffer,
+    max_streams: u32,
+    stream_window: u32,
+    conn_window: u32,
+    max_frame_size: u32,
+    max_header_list_size: uint,
+    is_client: bool
+) {
+    let win = h2_clamp_window_size(stream_window)
+    let cwin = h2_clamp_window_size(conn_window)
+    if cwin < win : cwin = win
+    let mfs = h2_clamp_frame_size(max_frame_size)
+    let has_hdr_limit = max_header_list_size > 0
+    let count: uint = has_hdr_limit ? 4 : 3
     h2_write_frame_header(out, count * 6, H2_SETTINGS, 0, 0)
     if is_client {
         // ENABLE_PUSH = 0
@@ -224,30 +301,42 @@ fn h2_encode_initial_settings(out: ByteBuffer, max_streams: u32, window_size: u3
     }
     // INITIAL_WINDOW_SIZE
     out.write_u16_be(4)
-    out.write_u32_be(window_size)
+    out.write_u32_be(win)
     // MAX_FRAME_SIZE
     out.write_u16_be(5)
-    out.write_u32_be(max_frame_size)
+    out.write_u32_be(mfs)
+    if has_hdr_limit {
+        // MAX_HEADER_LIST_SIZE
+        let hlim: u32 = max_header_list_size > 0xffffffff ? 0xffffffff : max_header_list_size.to(u32)
+        out.write_u16_be(6)
+        out.write_u32_be(hlim)
+    }
 
-    if window_size > H2_DEFAULT_WINDOW {
-        h2_encode_window_update(out, 0, window_size - H2_DEFAULT_WINDOW)
+    if cwin > H2_DEFAULT_WINDOW {
+        h2_encode_window_update(out, 0, cwin - H2_DEFAULT_WINDOW)
     }
 }
 
-fn h2_try_read_frame(buf: ByteBuffer, max_frame_size: uint) ?H2Frame !GrpcError {
-    if buf.length < 9 : return null
-    let view = buf.view()
-    let len: uint = (view[0].to(uint) << 16)
-        | (view[1].to(uint) << 8)
-        | view[2].to(uint)
+fn h2_peek_frame(data: local &[u8], pos: uint, max_frame_size: uint) ?(u8, u8, u32, uint) !GrpcError {
+    if data.length - pos < 9 : return null
+    let len: uint = (data[pos].to(uint) << 16)
+        | (data[pos + 1].to(uint) << 8)
+        | data[pos + 2].to(uint)
     if len > max_frame_size : throw err(.internal, "HTTP/2 frame exceeds max size")
-    if buf.length - 9 < len : return null
-    let kind = view[3]
-    let flags = view[4]
-    let stream: u32 = ((view[5].to(u32) << 24)
-        | (view[6].to(u32) << 16)
-        | (view[7].to(u32) << 8)
-        | view[8].to(u32)) & 0x7fffffff
+    if data.length - pos - 9 < len : return null
+    let kind = data[pos + 3]
+    let flags = data[pos + 4]
+    let stream: u32 = ((data[pos + 5].to(u32) << 24)
+        | (data[pos + 6].to(u32) << 16)
+        | (data[pos + 7].to(u32) << 8)
+        | data[pos + 8].to(u32)) & 0x7fffffff
+    return (kind, flags, stream, len)
+}
+
+fn h2_try_read_frame(buf: ByteBuffer, max_frame_size: uint) ?H2Frame !GrpcError {
+    let view = buf.view()
+    let hdr = (h2_peek_frame(view, 0, max_frame_size) !>) ?! return null
+    let kind, flags, stream, len = hdr
     let payload = len > 0 ? view.view(9, len).to_string() : ""
     buf.clear_until(9 + len)
     return H2Frame {

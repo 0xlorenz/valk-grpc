@@ -340,3 +340,349 @@ test "Stream interceptor and client stream cancellation" {
     }
     assert(cancelled_ok)
 }
+
+test "Zero-copy native HTTP/2 register_unary_into, client.unary_into, and recv_into" {
+    let srv = grpc.GrpcServer.new("127.0.0.1", 0)
+    srv.register_unary_into("/test.Fast/Double", fn(ctx: grpc.CallContext, req: &[u8], out: ByteBuffer) void !grpc.GrpcError {
+        ctx.set_header("x-fast", "1")
+        ctx.set_trailer("x-len", req.length.to_string())
+        out.write(req)
+        out.write(":")
+        out.write(req)
+    })
+    srv.register_bidi_stream("/test.Fast/StreamInto", fn(stream: grpc.ServerStream) void !grpc.GrpcError {
+        let buf = ByteBuffer.new(64)
+        while true {
+            buf.clear()
+            let got = stream.recv_into(buf) !>
+            if !got : break
+            stream.send(buf.view()) !>
+        }
+    })
+    let port = srv.bind() ! { assert(false) return }
+    co srv.start()
+    defer srv.shutdown(1000)
+
+    let client = grpc.GrpcClient.connect("dns:///127.0.0.1:%{port}") ! { assert(false) return }
+    defer client.close()
+
+    let out = ByteBuffer.new(64)
+    let hdrs, trls = client.unary_into("/test.Fast/Double", "valk", out) ! { assert(false) return }
+    assert(out.view().equals("valk:valk"))
+    assert((hdrs.get("x-fast") ?? "") == "1")
+    assert((trls.get("x-len") ?? "") == "4")
+
+    // Bidi stream with ClientStream.recv_into
+    let bs = client.bidi_stream("/test.Fast/StreamInto") ! { assert(false) return }
+    bs.send("chunk-a") ! { assert(false) return }
+    bs.send("chunk-b") ! { assert(false) return }
+    bs.close_send() ! { assert(false) return }
+    out.clear()
+    assert(bs.recv_into(out) ! { assert(false) return })
+    assert(out.view().equals("chunk-a"))
+    out.clear()
+    assert(bs.recv_into(out) ! { assert(false) return })
+    assert(out.view().equals("chunk-b"))
+    assert(!(bs.recv_into(out) ! { assert(false) return }))
+}
+
+test "Client unary and streaming interceptors and metadata value validation" {
+    let srv = grpc.GrpcServer.new("127.0.0.1", 0)
+    srv.register_unary("/test.Ic/Echo", fn(ctx: grpc.CallContext, req: String) String !grpc.GrpcError {
+        let a = ctx.metadata.get("x-order") ?? ""
+        let t = ctx.metadata.get("authorization") ?? ""
+        return "%{a}|%{t}|%{req}"
+    })
+    srv.register_server_stream("/test.Ic/Stream", fn(ctx: grpc.CallContext, req: String, stream: grpc.ServerStream) void !grpc.GrpcError {
+        let s = ctx.metadata.get("x-stream-auth") ?? ""
+        stream.send("%{s}:%{req}") !>
+    })
+    let port = srv.bind() ! { assert(false) return }
+    co srv.start()
+    defer srv.shutdown(1000)
+
+    let client = grpc.GrpcClient.connect("http://127.0.0.1:%{port}", grpc.ClientOptions { tls: true }) ! { assert(false) return }
+    defer client.close()
+
+    // Add two unary interceptors: outer runs first, inner runs second
+    client.add_unary_interceptor(fn(method: String, req: local &[u8], opts: ?grpc.CallOptions, next: grpc.ClientUnaryInvoker) grpc.UnaryResponse !grpc.GrpcError {
+        let o = opts ?? grpc.CallOptions {}
+        o.set_header("x-order", "outer")
+        return next(method, req, o) !>
+    })
+    client.add_unary_interceptor(fn(method: String, req: local &[u8], opts: ?grpc.CallOptions, next: grpc.ClientUnaryInvoker) grpc.UnaryResponse !grpc.GrpcError {
+        let o = opts ?? grpc.CallOptions {}
+        let prev = o.get_metadata().get("x-order") ?? ""
+        o.set_header("x-order", prev + "+inner")
+        o.set_header("authorization", "Bearer tok")
+        return next(method, req, o) !>
+    })
+    client.add_stream_interceptor(fn(method: String, opts: ?grpc.CallOptions, next: grpc.ClientStreamInvoker) grpc.ClientStream !grpc.GrpcError {
+        let o = opts ?? grpc.CallOptions {}
+        o.set_header("x-stream-auth", "s-ok")
+        return next(method, o) !>
+    })
+
+    let r = client.unary("/test.Ic/Echo", "hi") ! { assert(false) return }
+    assert(r.body == "outer+inner|Bearer tok|hi")
+
+    let ss = client.server_stream("/test.Ic/Stream", "go") ! { assert(false) return }
+    let sm = (ss.recv() ! { assert(false) return }) ?? ""
+    assert(sm == "s-ok:go")
+    assert(!isset(ss.recv() ! { assert(false) return }))
+
+    // CRLF injection in metadata rejected on client with INVALID_ARGUMENT
+    let bad_opts = grpc.CallOptions {}
+    bad_opts.set_header("x-bad", "evil\r\ninject")
+    let rejected = false
+    client.unary("/test.Ic/Echo", "x", bad_opts) ! {
+        rejected = E.code == grpc.StatusCode.invalid_argument
+    }
+    assert(rejected)
+}
+
+test "Keepalive PING, explicit ping(), graceful client shutdown, GOAWAY drain, and auto_reconnect" {
+    let srv = grpc.GrpcServer.new("127.0.0.1", 0)
+    srv.keepalive_time_ms = 60
+    srv.keepalive_timeout_ms = 1000
+    srv.register_unary("/test.Life/Ping", fn(ctx: grpc.CallContext, req: String) String !grpc.GrpcError {
+        let _ = ctx
+        return "pong:" + req
+    })
+    let port = srv.bind() ! { assert(false) return }
+    co srv.start()
+    defer srv.shutdown(1000)
+
+    let client = grpc.GrpcClient.connect("127.0.0.1:%{port}", grpc.ClientOptions {
+        keepalive_time_ms: 60
+        keepalive_timeout_ms: 1000
+        auto_reconnect: true
+    }) ! { assert(false) return }
+    assert(client.is_ready && !client.is_closed)
+
+    let rtt = client.ping(2000) ! { assert(false) return }
+    assert(rtt < 2000)
+
+    // Let background keepalive PING/PONG fire cleanly while idle
+    time.sleep_ms(140)
+    assert(client.is_ready)
+    let r1 = client.unary("/test.Life/Ping", "alive") ! { assert(false) return }
+    assert(r1.body == "pong:alive")
+
+    // Explicit reconnect opens a fresh connection and keeps working
+    client.reconnect() ! { assert(false) return }
+    assert(client.is_ready)
+    let r2 = client.unary("/test.Life/Ping", "after-reconnect") ! { assert(false) return }
+    assert(r2.body == "pong:after-reconnect")
+
+    // Graceful client shutdown marks client closed
+    client.shutdown(1000)
+    assert(client.is_closed && !client.is_ready)
+}
+
+test "Server idle timeout and client auto_reconnect after server GOAWAY" {
+    let srv = grpc.GrpcServer.new("127.0.0.1", 0)
+    srv.idle_timeout_ms = 100
+    srv.register_unary("/test.Idle/Echo", fn(ctx: grpc.CallContext, req: String) String !grpc.GrpcError {
+        let _ = ctx
+        return "idle:" + req
+    })
+    let port = srv.bind() ! { assert(false) return }
+    co srv.start()
+    defer srv.shutdown(1000)
+
+    let client = grpc.GrpcClient.connect("127.0.0.1:%{port}", grpc.ClientOptions {
+        auto_reconnect: true
+    }) ! { assert(false) return }
+    defer client.close()
+
+    let r1 = client.unary("/test.Idle/Echo", "first") ! { assert(false) return }
+    assert(r1.body == "idle:first")
+
+    // Wait for server idle_timeout_ms to send GOAWAY and close first connection
+    time.sleep_ms(220)
+    assert(!client.is_ready)
+
+    // With auto_reconnect: true, next RPC transparently opens a fresh HTTP/2 connection!
+    let r2 = client.unary("/test.Idle/Echo", "second") ! { assert(false) return }
+    assert(r2.body == "idle:second")
+    assert(client.is_ready)
+}
+
+test "Built-in grpc.health.v1.Health service (Check and Watch)" {
+    let srv = grpc.GrpcServer.new("127.0.0.1", 0)
+    let health = srv.register_health_service()
+    health.set_serving_status("demo.Orders", .serving)
+    let port = srv.bind() ! { assert(false) return }
+    co srv.start()
+    defer srv.shutdown(1000)
+
+    let client = grpc.GrpcClient.connect("127.0.0.1:%{port}") ! { assert(false) return }
+    defer client.close()
+
+    // Overall server health ("") defaults to SERVING
+    let st_all = client.health_check("") ! { assert(false) return }
+    assert(st_all == .serving)
+
+    let st_orders = client.health_check("demo.Orders") ! { assert(false) return }
+    assert(st_orders == .serving)
+
+    // Unknown service -> NOT_FOUND
+    let nf_ok = false
+    client.health_check("demo.Missing") ! {
+        nf_ok = E.code == grpc.StatusCode.not_found
+    }
+    assert(nf_ok)
+
+    // Watch streams initial status and subsequent transitions
+    let watch = client.health_watch("demo.Orders") ! { assert(false) return }
+    let w0 = grpc.decode_health_check_response((watch.recv() ! { assert(false) return }) ?? "") ! { assert(false) return }
+    assert(w0 == .serving)
+
+    health.set_serving_status("demo.Orders", .not_serving)
+    let w1 = grpc.decode_health_check_response((watch.recv() ! { assert(false) return }) ?? "") ! { assert(false) return }
+    assert(w1 == .not_serving)
+
+    health.clear_serving_status("demo.Orders")
+    let w2 = grpc.decode_health_check_response((watch.recv() ! { assert(false) return }) ?? "") ! { assert(false) return }
+    assert(w2 == .service_unknown)
+
+    watch.cancel()
+
+    // HealthService.shutdown marks all registered services NOT_SERVING
+    health.shutdown()
+    let st_after = client.health_check("") ! { assert(false) return }
+    assert(st_after == .not_serving)
+}
+
+test "CONTINUATION headers (>16 KiB), max_concurrent_streams REFUSED_STREAM, enable_gzip=false, and unknown handler" {
+    let srv = grpc.GrpcServer.new("127.0.0.1", 0)
+    srv.max_header_list_size = 64 * 1024
+    srv.max_concurrent_streams = 2
+    srv.enable_gzip = false
+
+    let release = sync.Waker.new() ! { assert(false) return }
+
+    srv.register_unary("/test.Lim/BigHdr", fn(ctx: grpc.CallContext, req: String) String !grpc.GrpcError {
+        ctx.compression = .gzip // Ignored because server.enable_gzip == false
+        let big = ctx.metadata.get("x-big-hdr") ?? ""
+        return "%{big.bytes}:%{req}"
+    })
+    srv.register_bidi_stream("/test.Lim/Hold", fn(stream: grpc.ServerStream) void !grpc.GrpcError {
+        stream.send_header() !>
+        release.wait(2000)
+        stream.send("done") !>
+    })
+    srv.set_unknown_stream_handler(fn(stream: grpc.ServerStream) void !grpc.GrpcError {
+        let req = (stream.recv() !>) ?? ""
+        stream.send("proxy:%{stream.ctx.method}:%{req}") !>
+    })
+
+    let port = srv.bind() ! { assert(false) return }
+    co srv.start()
+    defer {
+        release.wake()
+        srv.shutdown(1000)
+    }
+
+    let client = grpc.GrpcClient.connect("127.0.0.1:%{port}", grpc.ClientOptions {
+        max_header_list_size: 64 * 1024
+    }) ! { assert(false) return }
+    defer client.close()
+
+    // 1. CONTINUATION headers (> 20 KiB total metadata)
+    let copts = grpc.CallOptions {}
+    copts.set_header("x-big-hdr", "H".repeat(20_000))
+    let br = client.unary("/test.Lim/BigHdr", "ok", copts) ! { assert(false) return }
+    assert(br.body == "20000:ok")
+
+    // 2. enable_gzip = false rejects compressed client request with UNIMPLEMENTED
+    let gz_rejected = false
+    client.unary("/test.Lim/BigHdr", "zip", grpc.CallOptions { compression: .gzip }) ! {
+        gz_rejected = E.code == grpc.StatusCode.unimplemented
+    }
+    assert(gz_rejected)
+
+    // 3. Unknown method routed to unknown_stream_handler
+    let pr = client.unary("/any.Proxy/Method", "hello") ! { assert(false) return }
+    assert(pr.body == "proxy:/any.Proxy/Method:hello")
+
+    // 4. max_concurrent_streams = 2 -> 3rd concurrent stream gets REFUSED_STREAM (UNAVAILABLE)
+    let s1 = client.bidi_stream("/test.Lim/Hold") ! { assert(false) return }
+    let s2 = client.bidi_stream("/test.Lim/Hold") ! { assert(false) return }
+    let _ = s1.headers() ! { assert(false) return }
+    let _ = s2.headers() ! { assert(false) return }
+    let refused = false
+    client.unary("/test.Lim/BigHdr", "third") ! {
+        refused = E.code == grpc.StatusCode.unavailable
+    }
+    assert(refused)
+    release.wake()
+    let _ = s1.recv() ! { assert(false) return }
+    let _ = s2.recv() ! { assert(false) return }
+    s1.close_send() ! {}
+    s2.close_send() ! {}
+}
+
+test "End-to-end mutual TLS (mTLS) with client certificate verification" {
+    let tmp_dir = "tests/tmp/mtls_h2"
+    fs.create_dir_all(tmp_dir) ! { assert(false) return }
+    defer fs.delete_all(tmp_dir) _
+
+    let ca_key = "%{tmp_dir}/ca.key"
+    let ca_cert = "%{tmp_dir}/ca.pem"
+    let srv_key = "%{tmp_dir}/srv.key"
+    let srv_csr = "%{tmp_dir}/srv.csr"
+    let srv_cert = "%{tmp_dir}/srv.pem"
+    let srv_ext = "%{tmp_dir}/srv.ext"
+    let cli_key = "%{tmp_dir}/cli.key"
+    let cli_csr = "%{tmp_dir}/cli.csr"
+    let cli_cert = "%{tmp_dir}/cli.pem"
+
+    fs.write(srv_ext, "subjectAltName=IP:127.0.0.1,DNS:localhost\n") ! { assert(false) return }
+    let r1, _ = core.exec("openssl req -x509 -newkey rsa:2048 -keyout %{ca_key} -out %{ca_cert} -days 1 -nodes -subj /CN=TestCA 2>/dev/null")
+    assert(r1 == 0)
+    let r2, _ = core.exec("openssl req -newkey rsa:2048 -keyout %{srv_key} -out %{srv_csr} -nodes -subj /CN=localhost 2>/dev/null && openssl x509 -req -in %{srv_csr} -CA %{ca_cert} -CAkey %{ca_key} -CAcreateserial -out %{srv_cert} -days 1 -extfile %{srv_ext} 2>/dev/null")
+    assert(r2 == 0)
+    let r3, _ = core.exec("openssl req -newkey rsa:2048 -keyout %{cli_key} -out %{cli_csr} -nodes -subj /CN=client1 2>/dev/null && openssl x509 -req -in %{cli_csr} -CA %{ca_cert} -CAkey %{ca_key} -CAcreateserial -out %{cli_cert} -days 1 2>/dev/null")
+    assert(r3 == 0)
+
+    let srv = grpc.GrpcServer.new("127.0.0.1", 0)
+    srv.tls(srv_cert, srv_key) ! { assert(false) return }
+    srv.tls_client_ca(ca_cert, true) ! { assert(false) return }
+    srv.register_unary("/test.Mtls/Hello", fn(ctx: grpc.CallContext, req: String) String !grpc.GrpcError {
+        let _ = ctx
+        return "mtls:" + req
+    })
+    let port = srv.bind() ! { assert(false) return }
+    co srv.start()
+    defer srv.shutdown(1000)
+
+    // 1. Valid client certificate succeeds
+    let ok_client = grpc.GrpcClient.connect("https://127.0.0.1:%{port}", grpc.ClientOptions {
+        tls: true
+        verify_tls: true
+        ca_cert_path: ca_cert
+        client_cert_file: cli_cert
+        client_key_file: cli_key
+    }) ! { assert(false) return }
+    defer ok_client.close()
+    let resp = ok_client.unary("/test.Mtls/Hello", "verified") ! { assert(false) return }
+    assert(resp.body == "mtls:verified")
+
+    // 2. Missing client certificate fails handshake or first RPC
+    let rejected = false
+    let bad_client = grpc.GrpcClient.connect("https://127.0.0.1:%{port}", grpc.ClientOptions {
+        tls: true
+        verify_tls: true
+        ca_cert_path: ca_cert
+    }) ! {
+        rejected = true
+        return
+    }
+    defer bad_client.close()
+    bad_client.unary("/test.Mtls/Hello", "nope") ! {
+        rejected = true
+    }
+    assert(rejected)
+}

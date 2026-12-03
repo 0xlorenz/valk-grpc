@@ -38,7 +38,8 @@ service Greeter {
 
 class MyGreeter is GreeterService {
     + fn say_hello(ctx: grpc.CallContext, req: HelloRequest) HelloReply !grpc.GrpcError {
-        let _ = ctx
+        ctx.set_header(\"x-greeter\", \"v1\")
+        ctx.set_trailer(\"x-done\", \"yes\")
         if req.name == \"forbidden\" : throw grpc.err(.permission_denied, \"nope\")
         return HelloReply { message: \"Hello, \" + req.name + \"!\", count: 1 }
     }
@@ -85,6 +86,12 @@ fn main() {
     // 1. Unary
     let r1 = stub.say_hello(HelloRequest { name: \"Valk\" }) ! panic(E.to_string())
     assert(r1.message == \"Hello, Valk!\" && r1.count == 1)
+
+    // 1a. Typed unary response with headers and trailers
+    let full = raw_client.call_unary_response[HelloRequest, HelloReply](\"/greeter.v1.Greeter/SayHello\", HelloRequest { name: \"Meta\" }) ! panic(E.to_string())
+    assert(full.message.message == \"Hello, Meta!\")
+    assert((full.headers.get(\"x-greeter\") ?? \"\") == \"v1\")
+    assert((full.trailers.get(\"x-done\") ?? \"\") == \"yes\")
 
     // 1b. Unary error
     let denied = false

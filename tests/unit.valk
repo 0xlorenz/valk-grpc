@@ -168,3 +168,208 @@ test "Length-prefixed framing, gzip compression, streaming reassembly, and max s
     }
     assert(recv_too_big)
 }
+
+test "Zero-copy and buffer-reusing framing APIs (encode_frame_into, decode_frame_view, decode_frame_into, next_into)" {
+    let payload = "buffer-reusing gRPC payload ".repeat(15)
+    let frame_buf = ByteBuffer.new(64)
+    let written = grpc.encode_frame_into(payload, frame_buf, .identity) ! { assert(false) return }
+    assert(written == 5 + payload.bytes)
+    assert(frame_buf.length == written)
+
+    // decode_frame_view returns zero-copy slice
+    let vopt = grpc.decode_frame_view(frame_buf.view()) ! { assert(false) return }
+    let vtuple = vopt ?! { assert(false) return }
+    let view_slice, is_comp, vconsumed = vtuple
+    assert(!is_comp)
+    assert(vconsumed == written)
+    assert(view_slice.equals(payload))
+
+    // decode_frame_into writes directly into reusable ByteBuffer
+    let out = ByteBuffer.new(32)
+    let consumed = (grpc.decode_frame_into(frame_buf.view(), out, .identity) ! { assert(false) return }) ?! { assert(false) return }
+    assert(consumed == written)
+    assert(out.view().equals(payload))
+
+    // Gzip encode_frame_into & decode_frame_into
+    let gz_buf = ByteBuffer.new(64)
+    let gz_written = grpc.encode_frame_into(payload, gz_buf, .gzip) ! { assert(false) return }
+    assert(gz_written < written)
+    let gz_vtuple = (grpc.decode_frame_view(gz_buf.view()) ! { assert(false) return }) ?! { assert(false) return }
+    let _, gz_flag, gz_vlen = gz_vtuple
+    assert(gz_flag && gz_vlen == gz_written)
+
+    out.clear()
+    let gz_consumed = (grpc.decode_frame_into(gz_buf.view(), out, .gzip) ! { assert(false) return }) ?! { assert(false) return }
+    assert(gz_consumed == gz_written)
+    assert(out.view().equals(payload))
+
+    // Oversize encode_frame_into rolls back output buffer cleanly
+    let roll_buf = ByteBuffer.new(32)
+    roll_buf.write("keep")
+    let failed_over = false
+    grpc.encode_frame_into("1234567890", roll_buf, .gzip, 4) ! {
+        failed_over = E.code == grpc.StatusCode.resource_exhausted
+    }
+    assert(failed_over)
+    assert(roll_buf.view().equals("keep"))
+
+    // FrameDecoder.next_into, buffered_bytes, validate_header, reset
+    let fdec = grpc.FrameDecoder.new(.identity, 16)
+    fdec.push(frame_buf.view(0, 5))
+    assert(fdec.buffered_bytes == 5)
+    let hdr_over = false
+    fdec.validate_header() ! {
+        hdr_over = E.code == grpc.StatusCode.resource_exhausted
+    }
+    assert(hdr_over)
+    fdec.reset()
+    assert(fdec.buffered_bytes == 0)
+
+    let fdec2 = grpc.FrameDecoder.new(.identity, 1024)
+    fdec2.push(frame_buf.view())
+    out.clear()
+    let ok = fdec2.next_into(out) ! { assert(false) return }
+    assert(ok && out.view().equals(payload))
+    assert(!fdec2.has_partial())
+}
+
+test "Metadata validation, comma-joined/unpadded -bin, content-type check, and percent_*_into" {
+    // Unpadded base64 and comma-joined -bin values in get_bin
+    let md = grpc.Metadata.new()
+    // "hi" in unpadded base64 is "aGk", "ok" is "b2s"
+    md.set("x-data-bin", "aGk, b2s")
+    let first = (md.get_bin("x-data-bin") ! { assert(false) return }) ?? ""
+    assert(first == "hi")
+    let all = md.get_all_bin("x-data-bin") ! { assert(false) return }
+    assert(all.length == 2)
+    assert((all.get(0) !? "") == "hi")
+    assert((all.get(1) !? "") == "ok")
+
+    // Metadata value safety validation
+    assert(grpc.is_valid_metadata_value("Bearer abc.123-xyz"))
+    assert(grpc.is_valid_metadata_value("a\tb"))
+    assert(!grpc.is_valid_metadata_value("bad\r\nheader"))
+    assert(!grpc.is_valid_metadata_value("bad\nvalue"))
+    assert(!grpc.is_valid_metadata_value("bad\x00nul"))
+    assert(!grpc.is_valid_metadata_value("bad\x01ctrl"))
+    assert(!grpc.is_valid_metadata_value("bad\x7fdel"))
+
+    // Strict gRPC content-type validation
+    assert(grpc.is_valid_grpc_content_type("application/grpc"))
+    assert(grpc.is_valid_grpc_content_type("application/grpc+proto"))
+    assert(grpc.is_valid_grpc_content_type("application/grpc;charset=utf-8"))
+    assert(grpc.is_valid_grpc_content_type("APPLICATION/GRPC+json"))
+    assert(!grpc.is_valid_grpc_content_type("application/grpc-web"))
+    assert(!grpc.is_valid_grpc_content_type("application/grpcfoo"))
+    assert(!grpc.is_valid_grpc_content_type("text/plain"))
+
+    // percent_encode_into / percent_decode_into
+    let enc_buf = ByteBuffer.new(32)
+    let raw = "50% off\nnow!"
+    let ew = grpc.percent_encode_into(raw, enc_buf)
+    assert(ew == enc_buf.length)
+    assert(enc_buf.view().equals("50%25 off%0Anow!"))
+    let dec_buf = ByteBuffer.new(32)
+    let dw = grpc.percent_decode_into(enc_buf.view(), dec_buf)
+    assert(dw == raw.bytes)
+    assert(dec_buf.view().equals(raw))
+
+    // CallOptions & CallContext append/binary helpers
+    let copts = grpc.CallOptions {}
+    copts.append_header("x-m", "v1")
+    copts.append_header("x-m", "v2")
+    copts.append_bin_header("x-b", "p1")
+    copts.append_bin_header("x-b", "p2")
+    assert(copts.get_metadata().get_all("x-m").length == 2)
+    let cb = copts.get_metadata().get_all_bin("x-b") ! { assert(false) return }
+    assert(cb.length == 2 && (cb.get(1) !? "") == "p2")
+
+    let ctx = grpc.CallContext {}
+    ctx.append_header("x-h", "a")
+    ctx.append_header("x-h", "b")
+    ctx.set_bin_header("x-hb", "\x01\x02")
+    ctx.append_trailer("x-t", "c")
+    ctx.append_trailer("x-t", "d")
+    ctx.set_bin_trailer("x-tb", "\x03\x04")
+    assert(ctx.response_headers.get_all("x-h").length == 2)
+    assert((ctx.response_headers.get_bin("x-hb-bin") !? null ?? "") == "\x01\x02")
+    assert(ctx.response_trailers.get_all("x-t").length == 2)
+    assert((ctx.response_trailers.get_bin("x-tb-bin") !? null ?? "") == "\x03\x04")
+}
+
+test "Health protobuf wire codec and GrpcServer introspection / call_unary guards" {
+    // Health codec round-trip
+    assert(grpc.HealthStatus.serving.status_name() == "SERVING")
+    assert(grpc.HealthStatus.not_serving.status_name() == "NOT_SERVING")
+    assert(grpc.HealthStatus.service_unknown.status_name() == "SERVICE_UNKNOWN")
+    assert(grpc.encode_health_check_request("") == "")
+    assert((grpc.decode_health_check_request("") !? "err") == "")
+    let hreq = grpc.encode_health_check_request("demo.Greeter")
+    assert((grpc.decode_health_check_request(hreq) !? "") == "demo.Greeter")
+
+    let hres_srv = grpc.encode_health_check_response(.serving)
+    assert((grpc.decode_health_check_response(hres_srv) !? .unknown) == .serving)
+    let hres_ns = grpc.encode_health_check_response(.not_serving)
+    assert((grpc.decode_health_check_response(hres_ns) !? .unknown) == .not_serving)
+    let hres_unk = grpc.encode_health_check_response(.unknown)
+    assert(hres_unk == "")
+    assert((grpc.decode_health_check_response(hres_unk) !? .serving) == .unknown)
+
+    // Unknown fields skipped cleanly in HealthCheckRequest / Response
+    // field 2 varint (0x10 0x2A) + field 1 string "svc" (0x0A 0x03 "svc")
+    let with_unknown = "\x10\x2a\x0a\x03svc"
+    assert((grpc.decode_health_check_request(with_unknown) !? "") == "svc")
+
+    // GrpcServer introspection
+    let srv = grpc.GrpcServer.new()
+    srv.enable_gzip = false
+    srv.register_unary("/demo.Svc/One", fn(ctx: grpc.CallContext, req: String) String !grpc.GrpcError {
+        ctx.compression = .gzip
+        return "r:" + req
+    })
+    srv.register_unary_into("/demo.Svc/Truncate", fn(ctx: grpc.CallContext, req: &[u8], out: ByteBuffer) void !grpc.GrpcError {
+        let _ = ctx
+        let _ = req
+        out.clear() // Must not underflow out.length - 5!
+    })
+    assert(srv.has_method("/demo.Svc/One"))
+    assert(srv.has_method("demo.Svc/One"))
+    assert(!srv.has_method("/demo.Svc/Nope"))
+    assert(srv.registered_methods().length == 2)
+
+    // Underflow guard in call_unary
+    let trunc_call = grpc.UnaryCall { path: "/demo.Svc/Truncate", body: grpc.encode_frame("x") !! }
+    let trunc_reply = srv.call_unary(&trunc_call)
+    assert(trunc_reply.status == .internal)
+
+    // enable_gzip = false prevents response compression even if handler sets ctx.compression = .gzip
+    let nogz_call = grpc.UnaryCall {
+        path: "/demo.Svc/One"
+        body: grpc.encode_frame("hello") !!
+        accept_encoding: "identity,gzip"
+    }
+    let nogz_reply = srv.call_unary(&nogz_call)
+    assert(nogz_reply.status == .ok)
+    assert(nogz_reply.compression == .identity)
+    assert(!nogz_reply.headers().has("grpc-encoding"))
+
+    // Target parsing validation errors (fail immediately before network I/O)
+    let bad_empty = false
+    grpc.GrpcClient.connect("") ! { bad_empty = E.code == .invalid_argument }
+    assert(bad_empty)
+
+    let bad_ipv6 = false
+    grpc.GrpcClient.connect("[::1:50051") ! { bad_ipv6 = E.code == .invalid_argument }
+    assert(bad_ipv6)
+
+    let bad_port = false
+    grpc.GrpcClient.connect("127.0.0.1:99999") ! { bad_port = E.code == .invalid_argument }
+    assert(bad_port)
+
+    let bad_mtls = false
+    grpc.GrpcClient.connect("127.0.0.1:50051", grpc.ClientOptions {
+        tls: true
+        client_cert_file: "only-cert.pem"
+    }) ! { bad_mtls = E.code == .invalid_argument }
+    assert(bad_mtls)
+}

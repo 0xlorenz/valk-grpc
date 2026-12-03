@@ -1,6 +1,14 @@
 use grpc
 use valk.http
+use valk.net
 use valk.time
+
+fn alloc_free_port() u16 {
+    let sock = net.TcpServer.new("127.0.0.1", 0, false, 1000) ! panic("Failed to allocate ephemeral port")
+    let port = (sock.local_address() ! panic("Failed to inspect bound port")).port
+    sock.close() ! {}
+    return port
+}
 
 global http_adapter_grpc: ?grpc.GrpcServer (null)
 
@@ -99,7 +107,7 @@ fn check_http_adapter(port: u16) {
 }
 
 test "GrpcServer.handle_http serves unary gRPC alongside regular HTTP on valk.http.Server" {
-    let port: u16 = 29551
+    let port = alloc_free_port()
     let srv = http.Server.new("127.0.0.1", port, http_adapter_handler)
     srv.http2 = true
     co srv.start(1)
@@ -109,7 +117,7 @@ test "GrpcServer.handle_http serves unary gRPC alongside regular HTTP on valk.ht
 }
 
 test "GrpcServer.handle_http_direct serves unary gRPC from a direct handler" {
-    let port: u16 = 29553
+    let port = alloc_free_port()
     let srv = http.Server.new("127.0.0.1", port, http_adapter_direct_handler)
     srv.http2 = true
     co srv.start(1)
@@ -189,7 +197,7 @@ fn fast_adapter_direct_handler(req: &http.RequestView, res: http.ResponseWriter)
 }
 
 test "GrpcServer.handle_http_direct sends a plain reply with only the status trailer" {
-    let port: u16 = 29554
+    let port = alloc_free_port()
     let srv = http.Server.new("127.0.0.1", port, fast_adapter_direct_handler)
     srv.http2 = true
     co srv.start(1)
@@ -207,7 +215,7 @@ test "GrpcServer.handle_http_direct sends a plain reply with only the status tra
 }
 
 test "GrpcServer.handle_http zero-copy unary_into fast path without interceptors" {
-    let port: u16 = 29552
+    let port = alloc_free_port()
     let srv = http.Server.new("127.0.0.1", port, fast_adapter_handler)
     srv.http2 = true
     co srv.start(1)
