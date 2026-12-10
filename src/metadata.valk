@@ -181,6 +181,7 @@ fn decode_bin_header(raw: String) String !GrpcError {
 + fn is_valid_grpc_content_type(content_type: local &[u8]) bool {
     let prefix = "application/grpc"
     if content_type.length < prefix.bytes : return false
+    if content_type.length == prefix.bytes && content_type.equals(prefix) : return true
     let i: uint = 0
     while i < prefix.bytes {
         let c = content_type[i]
@@ -200,6 +201,23 @@ fn is_reserved_transport_header(key: String) bool {
         || key == "grpc-timeout" || key == "grpc-status"
         || key == "grpc-message" || key == "grpc-status-details-bin"
         || key == "content-length" || key == "user-agent"
+}
+
+fn is_reserved_transport_header_view(key: local &[u8]) bool {
+    let len = key.length
+    if len == 0 || key[0] == ':' : return true
+    if len == 2 : return key.equals("te") || key.equals_ignore_ascii_case("te")
+    if len == 10 : return key.equals("user-agent") || key.equals_ignore_ascii_case("user-agent")
+    if len == 11 : return key.equals("grpc-status") || key.equals_ignore_ascii_case("grpc-status")
+    if len == 12 {
+        return key.equals("content-type") || key.equals("grpc-timeout") || key.equals("grpc-message")
+            || key.equals_ignore_ascii_case("content-type") || key.equals_ignore_ascii_case("grpc-timeout") || key.equals_ignore_ascii_case("grpc-message")
+    }
+    if len == 13 : return key.equals("grpc-encoding") || key.equals_ignore_ascii_case("grpc-encoding")
+    if len == 14 : return key.equals("content-length") || key.equals_ignore_ascii_case("content-length")
+    if len == 20 : return key.equals("grpc-accept-encoding") || key.equals_ignore_ascii_case("grpc-accept-encoding")
+    if len == 23 : return key.equals("grpc-status-details-bin") || key.equals_ignore_ascii_case("grpc-status-details-bin")
+    return false
 }
 
 /// Percent-encodes `msg` into `out` per the gRPC HTTP/2 `grpc-message` specification

@@ -1,5 +1,6 @@
 use valk.crypto
 use valk.http
+use valk.net
 use valk.time
 
 /// Per-RPC client call configuration.
@@ -66,6 +67,7 @@ use valk.time
 
     _authority: String ("")
     _peer_address: String ("")
+    _peer_socket: net.SocketAddress (.{})
     _metadata: ?Metadata (null)
     _response_headers: ?Metadata (null)
     _response_trailers: ?Metadata (null)
@@ -85,8 +87,12 @@ use valk.time
     /// Remote peer address string.
     + get peer_address: String {
         if this._peer_address.bytes == 0 {
-            let req = this._http_req
-            if isset(req) && req.peer_address.port > 0 : this._peer_address = req.peer_address.ip()
+            if this._peer_socket.port > 0 {
+                this._peer_address = this._peer_socket.ip()
+            } else {
+                let req = this._http_req
+                if isset(req) && req.peer_address.port > 0 : this._peer_address = req.peer_address.ip()
+            }
         }
         return this._peer_address
     }

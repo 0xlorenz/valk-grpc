@@ -228,3 +228,69 @@ test "GrpcServer.handle_http zero-copy unary_into fast path without interceptors
     let r = client.unary("/demo.Fast/Ping", "abc") ! panic("fast ping failed: %{E}")
     assert(r.body == "pong:abc")
 }
+
+global fast_direct_meta_grpc: ?grpc.GrpcServer (null)
+
+fn fast_direct_meta_handler(req: &http.RequestView, res: http.ResponseWriter) {
+    let g = fast_direct_meta_grpc ?? <{
+        let srv = grpc.GrpcServer.new()
+        srv.register_unary_into("/demo.Fast/Meta", fn(ctx: grpc.CallContext, req: &[u8], out: ByteBuffer) void !grpc.GrpcError {
+            let tag = ctx.metadata.get("x-tag") ?? "-"
+            if tag == "zip" : ctx.compression = .gzip
+            if tag == "hdr" {
+                ctx.set_header("x-resp-h", "vh")
+                ctx.set_trailer("x-resp-t", "vt")
+            }
+            out.write(tag)
+            out.write("|")
+            out.write(ctx.authority)
+            out.write("|")
+            out.write(ctx.peer_address)
+            out.write("|")
+            out.write(req)
+        })
+        fast_direct_meta_grpc = srv
+        return srv
+    }
+    g.handle_http_direct(req, res)
+}
+
+test "GrpcServer.handle_http_direct zero-copy fast path handles metadata, authority, peer_address, gzip, custom trailers, and buffer reuse" {
+    let port = alloc_free_port()
+    let srv = http.Server.new("127.0.0.1", port, fast_direct_meta_handler)
+    srv.http2 = true
+    co srv.start(1)
+    time.sleep_ms(80)
+    defer srv.shutdown(2000)
+
+    let client = grpc.GrpcClient.connect("127.0.0.1:%{port}") ! panic("connect failed: %{E}")
+    defer client.close()
+
+    // Plain zero-copy calls exercising pooled response buffer reuse across requests
+    each 0 .. 4 as i {
+        let r = client.unary("/demo.Fast/Meta", "p%{i}") ! panic("plain direct failed: %{E}")
+        assert(r.body == "-|127.0.0.1:%{port}|127.0.0.1|p%{i}")
+        assert(r.headers.length == 0 && r.trailers.length == 0)
+    }
+
+    // Request metadata + custom response header and trailer
+    let opts = grpc.CallOptions {}
+    opts.set_header("x-tag", "hdr")
+    let r2 = client.unary("/demo.Fast/Meta", "body", opts) ! panic("meta direct failed: %{E}")
+    assert(r2.body == "hdr|127.0.0.1:%{port}|127.0.0.1|body")
+    assert((r2.headers.get("x-resp-h") ?? "") == "vh")
+    assert((r2.trailers.get("x-resp-t") ?? "") == "vt")
+
+    // Gzip response on fast path
+    let zip_opts = grpc.CallOptions {}
+    zip_opts.set_header("x-tag", "zip")
+    let r3 = client.unary("/demo.Fast/Meta", "compress-me", zip_opts) ! panic("gzip direct failed: %{E}")
+    assert(r3.body == "zip|127.0.0.1:%{port}|127.0.0.1|compress-me")
+
+    // Unknown method returns UNIMPLEMENTED
+    let unimpl_ok = false
+    client.unary("/demo.Fast/Unknown", "") ! {
+        unimpl_ok = E.code == .unimplemented
+    }
+    assert(unimpl_ok)
+}

@@ -20,6 +20,26 @@ class RegisteredMethod {
     bidi_stream_handler: ?BidiStreamHandler (null)
 }
 
+class MethodEntry {
+    path: String
+    reg: RegisteredMethod
+}
+
+global grpc_resp_buf_pool: Array[ByteBuffer] (.{})
+
+fn take_grpc_resp_buf() ByteBuffer {
+    let buf = grpc_resp_buf_pool.pop_last() !? ByteBuffer.new(64)
+    buf.clear()
+    return buf
+}
+
+fn give_grpc_resp_buf(buf: ByteBuffer) {
+    buf.clear()
+    if buf.size <= 4096 && grpc_resp_buf_pool.length < 64 {
+        grpc_resp_buf_pool.append(buf)
+    }
+}
+
 fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
     let i = list.length
     while i > 0 {
@@ -231,6 +251,7 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
     + enable_gzip: bool (true)
 
     - methods: Map[RegisteredMethod] (.{})
+    - method_entries: Array[MethodEntry] (.{})
     - unknown_stream_handler: ?BidiStreamHandler (null)
     - unary_interceptors: Array[UnaryInterceptor] (.{})
     - stream_interceptors: Array[StreamInterceptor] (.{})
@@ -263,9 +284,34 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
         ctx.set_client_ca(ca_file, required) ! throw err(.internal, "Failed to load TLS client CA")
     }
 
+    fn set_method(method: String, reg: RegisteredMethod) {
+        let path = normalize_method_path(method)
+        this.methods.set(path, reg)
+        each this.method_entries as entry {
+            if entry.path == path {
+                entry.reg = reg
+                return
+            }
+        }
+        this.method_entries.append(MethodEntry { path: path, reg: reg })
+    }
+
+    fn find_method_entry(path: local &[u8]) ?MethodEntry {
+        if this.method_entries.length <= 16 {
+            each this.method_entries as entry {
+                if entry.path.bytes == path.length && path.equals(entry.path) : return entry
+            }
+            return null
+        }
+        let path_str = path.to_string()
+        let reg = this.methods.get(path_str) !? null
+        if !isset(reg) : return null
+        return MethodEntry { path: path_str, reg: reg }
+    }
+
     /// Registers a unary RPC handler for `method` (e.g. `"/pkg.Service/Method"`).
     + fn register_unary(method: String, handler: UnaryHandler) {
-        this.methods.set(normalize_method_path(method), RegisteredMethod {
+        this.set_method(method, RegisteredMethod {
             kind: .unary
             unary_handler: handler
         })
@@ -273,7 +319,7 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
 
     /// Registers a zero-copy unary RPC handler that decodes from `&[u8]` and writes directly into `out`.
     + fn register_unary_into(method: String, handler: UnaryIntoHandler) {
-        this.methods.set(normalize_method_path(method), RegisteredMethod {
+        this.set_method(method, RegisteredMethod {
             kind: .unary
             unary_into_handler: handler
         })
@@ -281,7 +327,7 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
 
     /// Registers a server-streaming RPC handler for `method`.
     + fn register_server_stream(method: String, handler: ServerStreamHandler) {
-        this.methods.set(normalize_method_path(method), RegisteredMethod {
+        this.set_method(method, RegisteredMethod {
             kind: .server_stream
             server_stream_handler: handler
         })
@@ -289,7 +335,7 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
 
     /// Registers a client-streaming RPC handler for `method`.
     + fn register_client_stream(method: String, handler: ClientStreamHandler) {
-        this.methods.set(normalize_method_path(method), RegisteredMethod {
+        this.set_method(method, RegisteredMethod {
             kind: .client_stream
             client_stream_handler: handler
         })
@@ -297,7 +343,7 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
 
     /// Registers a bidirectional streaming RPC handler for `method`.
     + fn register_bidi_stream(method: String, handler: BidiStreamHandler) {
-        this.methods.set(normalize_method_path(method), RegisteredMethod {
+        this.set_method(method, RegisteredMethod {
             kind: .bidi_stream
             bidi_stream_handler: handler
         })
@@ -647,36 +693,228 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
             response.send_status(405)
             return
         }
-        let content_type = request.header_view("content-type") !? ""
-        if !is_valid_grpc_content_type(content_type) {
-            response.send_status(415)
-            return
-        }
-        let path = request.path.to_string()
-        let enc = request.header_view("grpc-encoding") !? ""
-        let tout = request.header_view("grpc-timeout") !? ""
-        let accept_enc = request.header_view("grpc-accept-encoding") !? ""
-        let auth_view = request.header_view("host") !? ""
-        let authority = auth_view.length > 0 ? auth_view.to_string() : ""
-        let peer_addr = request.peer_address.port > 0 ? request.peer_address.ip() : ""
-
+        let has_ct = false
+        let valid_ct = false
+        let enc: local &[u8] = ""
+        let tout: local &[u8] = ""
+        let accept_enc: local &[u8] = ""
+        let has_host = false
         let md: ?Metadata = null
-        let hdrs = request.headers()
-        each hdrs as val, key {
-            let lower = key.lower()
-            if lower == "host" || is_reserved_transport_header(lower) : continue
+
+        let it = request.header_iter()
+        while true {
+            let h = it.next() ?! break
+            let k = h.name
+            let v = h.value
+            let klen = k.length
+            if klen == 12 {
+                if k.equals("content-type") || k.equals_ignore_ascii_case("content-type") {
+                    if !has_ct {
+                        has_ct = true
+                        valid_ct = is_valid_grpc_content_type(v)
+                    }
+                    continue
+                }
+                if k.equals("grpc-timeout") || k.equals_ignore_ascii_case("grpc-timeout") {
+                    if tout.length == 0 : tout = v
+                    continue
+                }
+            } else if klen == 4 {
+                if k.equals("host") || k.equals_ignore_ascii_case("host") {
+                    has_host = true
+                    continue
+                }
+            } else if klen == 2 {
+                if k.equals("te") || k.equals_ignore_ascii_case("te") : continue
+            } else if klen == 13 {
+                if k.equals("grpc-encoding") || k.equals_ignore_ascii_case("grpc-encoding") {
+                    if enc.length == 0 : enc = v
+                    continue
+                }
+            } else if klen == 20 {
+                if k.equals("grpc-accept-encoding") || k.equals_ignore_ascii_case("grpc-accept-encoding") {
+                    if accept_enc.length == 0 : accept_enc = v
+                    continue
+                }
+            }
+            if is_reserved_transport_header_view(k) : continue
             let target = md ?? <{
                 let created = Metadata.new()
                 md = created
                 return created
             }
-            target.append(lower, val)
+            target.append(k.to_ascii_lower_string(), v.to_string())
+        }
+        if !valid_ct {
+            response.send_status(415)
+            return
         }
 
+        let entry = this.find_method_entry(request.path)
+        if !isset(entry) {
+            let path = request.path.to_string()
+            let reply = unary_error(err(.unimplemented, "Unknown method %{path}"), null)
+            response.send(reply.body, 200, "application/grpc", http_headers(reply.headers()), http_headers(reply.trailers()))
+            return
+        }
+        let reg = entry.reg
+        if reg.kind != .unary {
+            let reply = unary_error(err(.unimplemented, "Streaming RPCs require GrpcServer.start()"), null)
+            response.send(reply.body, 200, "application/grpc", http_headers(reply.headers()), http_headers(reply.trailers()))
+            return
+        }
+
+        let authority = has_host ? (request.header("host") !? "") : ""
+        let owned_body = request.body_string()
+
+        let into_handler = reg.unary_into_handler
+        if isset(into_handler) && this.unary_interceptors.length == 0 {
+            let accepted = this.enable_gzip ? "identity,gzip" : "identity"
+            let req_comp = Compression.identity
+            if enc.length > 0 {
+                req_comp = compression_from_name(enc.to_string()) ! {
+                    let reply = unary_error(E, null, accepted)
+                    response.send(reply.body, 200, "application/grpc", http_headers(reply.headers()), http_headers(reply.trailers()))
+                    return
+                }
+                if req_comp == .gzip && !this.enable_gzip {
+                    let reply = unary_error(err(.unimplemented, "gzip compression disabled on server"), null, accepted)
+                    response.send(reply.body, 200, "application/grpc", http_headers(reply.headers()), http_headers(reply.trailers()))
+                    return
+                }
+            }
+
+            let deadline_ms: uint = 0
+            if tout.length > 0 {
+                let ms = parse_timeout_ms(tout.to_string()) ! {
+                    let reply = unary_error(E, null)
+                    response.send(reply.body, 200, "application/grpc", http_headers(reply.headers()), http_headers(reply.trailers()))
+                    return
+                }
+                deadline_ms = time.mono_ms() + ms
+            }
+
+            let ctx = CallContext {
+                method: entry.path
+                deadline_ms: deadline_ms
+                _authority: authority
+                _peer_socket: request.peer_address
+                _metadata: md
+            }
+            if accept_enc.length > 0 {
+                ctx._client_accepts_gzip = accepts_gzip(accept_enc.to_string())
+                ctx._gzip_checked = true
+            }
+            if ctx.is_expired() {
+                let reply = unary_error(err(.deadline_exceeded, "RPC deadline exceeded"), ctx)
+                response.send(reply.body, 200, "application/grpc", http_headers(reply.headers()), http_headers(reply.trailers()))
+                return
+            }
+
+            let handler_req: &[u8] = ""
+            let decoded_holder = ""
+            if owned_body.bytes > 0 {
+                if owned_body.bytes < 5 {
+                    let reply = unary_error(err(.internal, "Truncated gRPC request message"), ctx)
+                    response.send(reply.body, 200, "application/grpc", http_headers(reply.headers()), http_headers(reply.trailers()))
+                    return
+                }
+                let flag = owned_body[0]
+                if flag != 0 && flag != 1 {
+                    let reply = unary_error(err(.internal, "Invalid gRPC compressed flag: %{flag}"), ctx)
+                    response.send(reply.body, 200, "application/grpc", http_headers(reply.headers()), http_headers(reply.trailers()))
+                    return
+                }
+                let msg_len = u32.read_big_endian(owned_body.view(1, 4)).to(uint)
+                if this.max_recv_message_size > 0 && msg_len > this.max_recv_message_size {
+                    let reply = unary_error(err(.resource_exhausted, "Received message size %{msg_len} exceeds limit %{this.max_recv_message_size}"), ctx)
+                    response.send(reply.body, 200, "application/grpc", http_headers(reply.headers()), http_headers(reply.trailers()))
+                    return
+                }
+                if owned_body.bytes - 5 < msg_len {
+                    let reply = unary_error(err(.internal, "Truncated gRPC request message"), ctx)
+                    response.send(reply.body, 200, "application/grpc", http_headers(reply.headers()), http_headers(reply.trailers()))
+                    return
+                }
+                if 5 + msg_len < owned_body.bytes {
+                    let reply = unary_error(err(.internal, "Unexpected extra message in unary gRPC request"), ctx)
+                    response.send(reply.body, 200, "application/grpc", http_headers(reply.headers()), http_headers(reply.trailers()))
+                    return
+                }
+                if flag == 0 {
+                    handler_req = owned_body.view(5, msg_len)
+                } else {
+                    let decoded = decode_frame(owned_body, req_comp, this.max_recv_message_size) ! {
+                        let reply = unary_error(E, ctx)
+                        response.send(reply.body, 200, "application/grpc", http_headers(reply.headers()), http_headers(reply.trailers()))
+                        return
+                    }
+                    let pair = decoded ?! {
+                        let reply = unary_error(err(.internal, "Truncated gRPC request message"), ctx)
+                        response.send(reply.body, 200, "application/grpc", http_headers(reply.headers()), http_headers(reply.trailers()))
+                        return
+                    }
+                    let payload, _ = pair
+                    decoded_holder = payload
+                    handler_req = decoded_holder
+                }
+            }
+
+            let out = take_grpc_resp_buf()
+            defer give_grpc_resp_buf(out)
+            out.write_byte(0)
+            out.write_u32_be(0)
+            into_handler(ctx, handler_req, out) ! {
+                let reply = unary_error(E, ctx)
+                response.send(reply.body, 200, "application/grpc", http_headers(reply.headers()), http_headers(reply.trailers()))
+                return
+            }
+            if ctx.is_expired() {
+                let reply = unary_error(err(.deadline_exceeded, "RPC deadline exceeded"), ctx)
+                response.send(reply.body, 200, "application/grpc", http_headers(reply.headers()), http_headers(reply.trailers()))
+                return
+            }
+            if out.length < 5 {
+                let reply = unary_error(err(.internal, "UnaryIntoHandler truncated frame header"), ctx)
+                response.send(reply.body, 200, "application/grpc", http_headers(reply.headers()), http_headers(reply.trailers()))
+                return
+            }
+            let payload_len = out.length - 5
+            if this.max_send_message_size > 0 && payload_len > this.max_send_message_size {
+                let reply = unary_error(err(.resource_exhausted, "Outgoing message size %{payload_len} exceeds limit %{this.max_send_message_size}"), ctx)
+                response.send(reply.body, 200, "application/grpc", http_headers(reply.headers()), http_headers(reply.trailers()))
+                return
+            }
+            if this.enable_gzip && ctx.compression == .gzip && ctx.client_accepts_gzip {
+                let frame = encode_frame(out.view(5, payload_len), .gzip, this.max_send_message_size) ! {
+                    let reply = unary_error(E, ctx)
+                    response.send(reply.body, 200, "application/grpc", http_headers(reply.headers()), http_headers(reply.trailers()))
+                    return
+                }
+                let reply = UnaryReply { body: frame, compression: .gzip, context: ctx }
+                response.send(reply.body, 200, "application/grpc", http_headers(reply.headers()), http_headers(reply.trailers()))
+                return
+            }
+            if payload_len > 0xffffffff {
+                let reply = unary_error(err(.resource_exhausted, "Message length exceeds 32-bit gRPC frame limit"), ctx)
+                response.send(reply.body, 200, "application/grpc", http_headers(reply.headers()), http_headers(reply.trailers()))
+                return
+            }
+            u32.write_big_endian(payload_len.to(u32), out.view(1, 4))
+            if !isset(ctx._response_headers) && !isset(ctx._response_trailers) {
+                response.send(out.view(0, out.length), 200, "application/grpc", null, grpc_ok_trailers)
+                return
+            }
+            let reply = UnaryReply { context: ctx }
+            response.send(out.view(0, out.length), 200, "application/grpc", http_headers(reply.headers()), http_headers(reply.trailers()))
+            return
+        }
+
+        let peer_addr = request.peer_address.port > 0 ? request.peer_address.ip() : ""
         let reply = this.call_unary_core(
-            path,
-            request.body,
-            null,
+            entry.path,
+            owned_body,
+            owned_body,
             enc,
             tout,
             accept_enc,
