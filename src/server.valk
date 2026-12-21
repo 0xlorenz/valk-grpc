@@ -28,7 +28,7 @@ class MethodEntry {
 global grpc_resp_buf_pool: Array[ByteBuffer] (.{})
 
 fn take_grpc_resp_buf() ByteBuffer {
-    let buf = grpc_resp_buf_pool.pop_last() !? ByteBuffer.new(64)
+    let buf = grpc_resp_buf_pool.pop_last() ! ByteBuffer.new(64)
     buf.clear()
     return buf
 }
@@ -93,7 +93,7 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
 
             let pair_opt = this.decoder.next_consumed() !>
             if isset(pair_opt) {
-                let msg, consumed = pair_opt ?! continue
+                let msg, consumed = pair_opt ?? continue
                 this.conn.ack_stream_bytes(this, consumed, false)
                 return msg
             }
@@ -280,7 +280,7 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
 
     /// Configures mutual TLS client certificate verification against `ca_file`.
     + fn tls_client_ca(ca_file: String, required: bool (true)) !GrpcError {
-        let ctx = this.tls_context ?! throw err(.failed_precondition, "Call tls() before tls_client_ca()")
+        let ctx = this.tls_context ?? throw err(.failed_precondition, "Call tls() before tls_client_ca()")
         ctx.set_client_ca(ca_file, required) ! throw err(.internal, "Failed to load TLS client CA")
     }
 
@@ -304,7 +304,7 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
             return null
         }
         let path_str = path.to_string()
-        let reg = this.methods.get(path_str) !? null
+        let reg = this.methods.get(path_str) ! null
         if !isset(reg) : return null
         return MethodEntry { path: path_str, reg: reg }
     }
@@ -395,7 +395,7 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
         }
         let bp = this.port
         if bp == 0 {
-            let addr = sock.local_address() !? net.SocketAddress {}
+            let addr = sock.local_address() ! net.SocketAddress {}
             bp = addr.port
         }
         this.listener = sock
@@ -406,7 +406,7 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
     /// Binds (if not already bound) and serves incoming HTTP/2 gRPC connections until `shutdown()`.
     + fn start() !GrpcError {
         this.bind() !>
-        let sock = this.listener ?! throw err(.internal, "Server listener not initialized")
+        let sock = this.listener ?? throw err(.internal, "Server listener not initialized")
         let err_backoff_ms: uint = 5
         while !this.stopping {
             let con = sock.accept(100) ! {
@@ -465,7 +465,7 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
                 return
             }
         }
-        let peer_addr = con.peer_address() !? net.SocketAddress {}
+        let peer_addr = con.peer_address() ! net.SocketAddress {}
         let peer_str = peer_addr.ip()
         let stream_win = h2_clamp_window_size(this.initial_window_size)
         let conn_win = h2_clamp_window_size(this.initial_conn_window_size)
@@ -534,7 +534,7 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
         metadata: ?Metadata,
         http_request: ?http.Request
     ) UnaryReply {
-        let reg = this.methods.get(path) !? null
+        let reg = this.methods.get(path) ! null
         if !isset(reg) {
             return unary_error(err(.unimplemented, "Unknown method %{path}"), null)
         }
@@ -609,7 +609,7 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
                 let decoded = decode_frame(body, req_comp, this.max_recv_message_size) ! {
                     return unary_error(E, ctx)
                 }
-                let pair = decoded ?! return unary_error(err(.internal, "Truncated gRPC request message"), ctx)
+                let pair = decoded ?? return unary_error(err(.internal, "Truncated gRPC request message"), ctx)
                 let payload, _ = pair
                 decoded_holder = payload
                 req_slice = decoded_holder
@@ -655,7 +655,7 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
             if !isset(base) && isset(into_handler) {
                 base = wrap_unary_into(into_handler)
             }
-            let handler = base ?! {
+            let handler = base ?? {
                 return unary_error(err(.unimplemented, "Missing unary handler"), ctx)
             }
             let chain = this.build_unary_chain(handler)
@@ -678,7 +678,7 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
     /// HTTP/2 listener alongside regular HTTP/WebSocket routes; see `call_unary`.
     + fn handle_http(request: http.Request) http.Response {
         if request.method != "POST" : return http.Response.empty(405)
-        let content_type = request.header("content-type") !? ""
+        let content_type = request.header("content-type") ! ""
         if !is_valid_grpc_content_type(content_type) : return http.Response.empty(415)
         let call = unary_http_call(request)
         let reply = this.call_unary(&call)
@@ -703,7 +703,7 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
 
         let it = request.header_iter()
         while true {
-            let h = it.next() ?! break
+            let h = it.next() ?? break
             let k = h.name
             let v = h.value
             let klen = k.length
@@ -738,10 +738,10 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
                 }
             }
             if is_reserved_transport_header_view(k) : continue
-            let target = md ?? <{
+            let target = md ?? {
                 let created = Metadata.new()
                 md = created
-                return created
+                <- created
             }
             target.append(k.to_ascii_lower_string(), v.to_string())
         }
@@ -764,7 +764,7 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
             return
         }
 
-        let authority = has_host ? (request.header("host") !? "") : ""
+        let authority = has_host ? (request.header("host") ! "") : ""
         let owned_body = request.body_string()
 
         let into_handler = reg.unary_into_handler
@@ -849,7 +849,7 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
                         response.send(reply.body, 200, "application/grpc", http_headers(reply.headers()), http_headers(reply.trailers()))
                         return
                     }
-                    let pair = decoded ?! {
+                    let pair = decoded ?? {
                         let reply = unary_error(err(.internal, "Truncated gRPC request message"), ctx)
                         response.send(reply.body, 200, "application/grpc", http_headers(reply.headers()), http_headers(reply.trailers()))
                         return
@@ -960,8 +960,8 @@ fn unary_http_call(request: http.Request) UnaryCall {
     return UnaryCall {
         path: request.path
         body: request.body
-        encoding: request.header("grpc-encoding") !? ""
-        timeout: request.header("grpc-timeout") !? ""
+        encoding: request.header("grpc-encoding") ! ""
+        timeout: request.header("grpc-timeout") ! ""
         http_request: request
     }
 }
@@ -1303,7 +1303,7 @@ class ServerH2Conn {
                 if pos > 0 : this.recv_buf.clear_until(pos)
                 this.last_h2_error = H2_ERR_FRAME_SIZE
                 throw E
-            }) ?! break
+            }) ?? break
             let kind, flags, stream, len = hdr
             let payload = view.view(pos + 9, len)
             pos += 9 + len
@@ -1391,7 +1391,7 @@ class ServerH2Conn {
             let inc = (h2_read_u32_be(payload, 0) & 0x7fffffff).to(int)
             if inc <= 0 {
                 if stream == 0 : this.proto_err(H2_ERR_PROTOCOL, "Zero WINDOW_UPDATE increment on connection") !>
-                let st = this.streams.get(stream) !? null
+                let st = this.streams.get(stream) ! null
                 if isset(st) {
                     st.cancelled = true
                     st.wake_window_waiters()
@@ -1409,7 +1409,7 @@ class ServerH2Conn {
                 this.send_window += inc
                 this.wake_window_waiters()
             } else {
-                let st = this.streams.get(stream) !? null
+                let st = this.streams.get(stream) ! null
                 if isset(st) {
                     if st.send_window > 0x7fffffff - inc {
                         st.cancelled = true
@@ -1443,7 +1443,7 @@ class ServerH2Conn {
         if kind == H2_RST_STREAM {
             if stream == 0 : this.proto_err(H2_ERR_PROTOCOL, "RST_STREAM frame on stream 0") !>
             if payload.length != 4 : this.proto_err(H2_ERR_FRAME_SIZE, "Invalid RST_STREAM length") !>
-            let st = this.streams.get(stream) !? null
+            let st = this.streams.get(stream) ! null
             if isset(st) {
                 st.cancelled = true
                 st.wake_all()
@@ -1457,11 +1457,11 @@ class ServerH2Conn {
             let fields = (this.assembler.accept_and_decode(this.decoder, kind, flags, stream, payload) ! {
                 this.last_h2_error = H2_ERR_COMPRESSION
                 throw E
-            }) ?! return
+            }) ?? return
             let end_stream = this.assembler.end_stream
 
             if this.streams.has(stream) {
-                let st = this.streams.get(stream) !? null
+                let st = this.streams.get(stream) ! null
                 if isset(st) {
                     if st.remote_eof {
                         this.send_rst_stream(stream, H2_ERR_STREAM_CLOSED)
@@ -1496,7 +1496,7 @@ class ServerH2Conn {
             if this.conn_recv_window < 0 {
                 this.proto_err(H2_ERR_FLOW_CONTROL, "Connection receive window exceeded") !>
             }
-            let st = this.streams.get(stream) !? null
+            let st = this.streams.get(stream) ! null
             if !isset(st) {
                 this.conn_unacked_recv += flow_len
                 this.maybe_send_conn_window_update(false)
@@ -1634,10 +1634,10 @@ class ServerH2Conn {
             else if f.name == "grpc-accept-encoding" : grpc_accept_encoding = f.value
             else if f.name == "grpc-timeout" : grpc_timeout = f.value
             else if !is_reserved_transport_header(f.name) {
-                let target = md ?? <{
+                let target = md ?? {
                     let created = Metadata.new()
                     md = created
-                    return created
+                    <- created
                 }
                 target.append(f.name, f.value)
             }
@@ -1714,7 +1714,7 @@ class ServerH2Conn {
             if this.draining && this.streams.length == 0 : this.close()
         }
 
-        let reg = this.server.methods.get(st.ctx.method) !? null
+        let reg = this.server.methods.get(st.ctx.method) ! null
         if !isset(reg) {
             let fallback = this.server.unknown_stream_handler
             if isset(fallback) {
@@ -1807,7 +1807,7 @@ class ServerH2Conn {
             if !isset(base) && isset(into_handler) {
                 base = wrap_unary_into(into_handler)
             }
-            let handler = base ?! {
+            let handler = base ?? {
                 this.finish_stream(st, err(.unimplemented, "Missing unary handler"))
                 return
             }
@@ -1815,7 +1815,7 @@ class ServerH2Conn {
                 this.finish_stream(st, E)
                 return
             }
-            let req_bytes = req_opt ?! {
+            let req_bytes = req_opt ?? {
                 this.finish_stream(st, err(.internal, "Expected request message for unary RPC"))
                 return
             }
@@ -1852,7 +1852,7 @@ class ServerH2Conn {
         }
 
         if reg.kind == .server_stream {
-            let handler = reg.server_stream_handler ?! {
+            let handler = reg.server_stream_handler ?? {
                 this.finish_stream(st, err(.unimplemented, "Missing server stream handler"))
                 return
             }
@@ -1860,7 +1860,7 @@ class ServerH2Conn {
                 this.finish_stream(st, E)
                 return
             }
-            let req_bytes = req_opt ?! {
+            let req_bytes = req_opt ?? {
                 this.finish_stream(st, err(.internal, "Expected request message for server-streaming RPC"))
                 return
             }
@@ -1887,7 +1887,7 @@ class ServerH2Conn {
         }
 
         if reg.kind == .client_stream {
-            let handler = reg.client_stream_handler ?! {
+            let handler = reg.client_stream_handler ?? {
                 this.finish_stream(st, err(.unimplemented, "Missing client stream handler"))
                 return
             }
@@ -1905,7 +1905,7 @@ class ServerH2Conn {
         }
 
         // Bidi stream
-        let handler = reg.bidi_stream_handler ?! {
+        let handler = reg.bidi_stream_handler ?? {
             this.finish_stream(st, err(.unimplemented, "Missing bidi stream handler"))
             return
         }

@@ -131,7 +131,7 @@ class PendingPing {
                 throw E
             }
             if isset(pair_opt) {
-                let msg, consumed = pair_opt ?! continue
+                let msg, consumed = pair_opt ?? continue
                 this.conn.ack_stream_bytes(this, consumed, false)
                 return msg
             }
@@ -201,7 +201,7 @@ class PendingPing {
     /// verifies trailers, and returns `(body, trailers)`.
     + fn finish() (String, Metadata) !GrpcError {
         this.close_send() !>
-        let body = (this.recv() !>) ?! throw err(.internal, "Server closed stream without sending a response message")
+        let body = (this.recv() !>) ?? throw err(.internal, "Server closed stream without sending a response message")
         // Drain to verify trailing status if not yet at EOF or extra bytes remain
         if !this.remote_eof || this.decoder.has_partial() {
             let extra = this.recv() !>
@@ -258,7 +258,7 @@ class PendingPing {
             if code == .ok : return
             let det = ""
             if this.grpc_details_bin.bytes > 0 {
-                det = crypto.base64_decode(this.grpc_details_bin) !? ""
+                det = crypto.base64_decode(this.grpc_details_bin) ! ""
             }
             throw err(code, percent_decode(this.grpc_message), det)
         }
@@ -879,7 +879,7 @@ class ClientH2Conn {
             let hdr = (h2_peek_frame(view, pos, this.local_max_frame_size) ! {
                 if pos > 0 : this.recv_buf.clear_until(pos)
                 throw E
-            }) ?! break
+            }) ?? break
             let kind, flags, stream, len = hdr
             let payload = view.view(pos + 9, len)
             pos += 9 + len
@@ -972,7 +972,7 @@ class ClientH2Conn {
             let inc = (h2_read_u32_be(payload, 0) & 0x7fffffff).to(int)
             if inc <= 0 {
                 if stream == 0 : throw err(.internal, "Zero connection WINDOW_UPDATE")
-                let st = this.streams.get(stream) !? null
+                let st = this.streams.get(stream) ! null
                 if isset(st) {
                     this.streams.remove(stream)
                     this.release_stream_flow(st)
@@ -988,7 +988,7 @@ class ClientH2Conn {
                 this.send_window += inc
                 this.wake_window_waiters()
             } else {
-                let st = this.streams.get(stream) !? null
+                let st = this.streams.get(stream) ! null
                 if isset(st) {
                     if st.send_window > 0x7fffffff - inc {
                         this.streams.remove(stream)
@@ -1019,7 +1019,7 @@ class ClientH2Conn {
             each this.streams as _, sid : keys.append(sid)
             each keys as sid {
                 if sid > last_stream {
-                    let st = this.streams.get(sid) !? null
+                    let st = this.streams.get(sid) ! null
                     if isset(st) {
                         this.streams.remove(sid)
                         this.release_stream_flow(st)
@@ -1034,7 +1034,7 @@ class ClientH2Conn {
             if stream == 0 : throw err(.internal, "RST_STREAM frame on stream 0")
             if payload.length != 4 : throw err(.internal, "Invalid RST_STREAM length")
             let code = h2_read_u32_be(payload, 0)
-            let st = this.streams.get(stream) !? null
+            let st = this.streams.get(stream) ! null
             if isset(st) {
                 this.streams.remove(stream)
                 this.release_stream_flow(st)
@@ -1045,9 +1045,9 @@ class ClientH2Conn {
         }
 
         if kind == H2_HEADERS || kind == H2_CONTINUATION {
-            let fields = (this.assembler.accept_and_decode(this.decoder, kind, flags, stream, payload) !>) ?! return
+            let fields = (this.assembler.accept_and_decode(this.decoder, kind, flags, stream, payload) !>) ?? return
             let end_stream = this.assembler.end_stream
-            let st = this.streams.get(stream) !? null
+            let st = this.streams.get(stream) ! null
             if !isset(st) : return
             if st.remote_eof {
                 this.send_rst_stream(stream, H2_ERR_STREAM_CLOSED)
@@ -1061,7 +1061,7 @@ class ClientH2Conn {
                 let has_content_type = false
                 each fields as f {
                     if f.name == ":status" {
-                        status_val = (f.value.to_uint() !? 0).to(u16)
+                        status_val = (f.value.to_uint() ! 0).to(u16)
                     } else if f.name == "content-type" {
                         content_type = f.value
                         has_content_type = true
@@ -1088,7 +1088,7 @@ class ClientH2Conn {
                         }
                         st.decoder.compression = comp
                     } else if f.name == "grpc-status" {
-                        let parsed = f.value.to_int() !? 2
+                        let parsed = f.value.to_int() ! 2
                         st.grpc_status_set = true
                         st.grpc_status_code = parsed.to(i32)
                     } else if f.name == "grpc-message" {
@@ -1120,7 +1120,7 @@ class ClientH2Conn {
                 // Trailing HEADERS frame
                 each fields as f {
                     if f.name == "grpc-status" {
-                        let parsed = f.value.to_int() !? 2
+                        let parsed = f.value.to_int() ! 2
                         st.grpc_status_set = true
                         st.grpc_status_code = parsed.to(i32)
                     } else if f.name == "grpc-message" {
@@ -1149,7 +1149,7 @@ class ClientH2Conn {
             if this.conn_recv_window < 0 {
                 throw err(.internal, "Connection receive window exceeded")
             }
-            let st = this.streams.get(stream) !? null
+            let st = this.streams.get(stream) ! null
             if !isset(st) {
                 this.conn_unacked_recv += flow_len
                 this.maybe_send_conn_window_update(false)
@@ -1372,7 +1372,7 @@ class ClientH2Conn {
     fn invoke_unary_raw(method: String, request: local &[u8], options: ?CallOptions) UnaryResponse !GrpcError {
         let conn = this.active_conn() !>
         let stream = conn.open_stream_with_request(method, request, options) !>
-        let body = (stream.recv() !>) ?! throw err(.internal, "Server closed stream without sending a response message")
+        let body = (stream.recv() !>) ?? throw err(.internal, "Server closed stream without sending a response message")
         if !stream.remote_eof || stream.decoder.has_partial() {
             let extra = stream.recv() !>
             if isset(extra) {
@@ -1598,7 +1598,7 @@ fn parse_grpc_target(target: String, default_tls: bool) (String, u16, bool) !Grp
             port = p.to(u16)
         }
     } else {
-        let colon = s.index_of_byte(':') !? s.bytes
+        let colon = s.index_of_byte(':') ! s.bytes
         if colon < s.bytes {
             host = s.range(0, colon)
             let p = s.range(colon + 1, s.bytes - colon - 1).to_uint() ! throw err(.invalid_argument, "Invalid port in target: %{target}")

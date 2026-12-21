@@ -79,7 +79,7 @@ use valk.time
     + get authority: String {
         if this._authority.bytes == 0 {
             let req = this._http_req
-            if isset(req) : this._authority = req.header("host") !? ""
+            if isset(req) : this._authority = req.header("host") ! ""
         }
         return this._authority
     }
@@ -103,7 +103,7 @@ use valk.time
             this._gzip_checked = true
             let req = this._http_req
             if isset(req) {
-                let enc = req.header("grpc-accept-encoding") !? ""
+                let enc = req.header("grpc-accept-encoding") ! ""
                 if enc.bytes > 0 : this._client_accepts_gzip = accepts_gzip(enc)
             }
         }
@@ -259,7 +259,7 @@ use valk.time
     // Nothing to send but the body and an OK status
     fn is_plain() bool {
         if this.status != .ok || this.compression != .identity || this.accept_encoding.bytes > 0 : return false
-        let ctx = this.context ?! return true
+        let ctx = this.context ?? return true
         return !isset(ctx._response_headers) && !isset(ctx._response_trailers)
     }
 

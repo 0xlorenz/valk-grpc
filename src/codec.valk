@@ -33,7 +33,7 @@
 
     /// Receives and decodes the next `Req` message, or `null` at client EOF.
     + fn recv() ?Req !GrpcError {
-        let bytes = (this.raw.recv() !>) ?! return null
+        let bytes = (this.raw.recv() !>) ?? return null
         return Req.decode_proto(bytes) ! throw err(.invalid_argument, "Invalid request message: %{E.message}")
     }
 
@@ -83,7 +83,7 @@
 
     /// Receives and decodes the next `Res` message, or `null` on clean OK EOF.
     + fn recv() ?Res !GrpcError {
-        let bytes = (this.raw.recv() !>) ?! return null
+        let bytes = (this.raw.recv() !>) ?? return null
         return decode_proto[Res](bytes) !>
     }
 

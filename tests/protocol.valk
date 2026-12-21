@@ -39,12 +39,12 @@ fn raw_read_exact(con: net.TcpConnection, count: uint, timeout_ms: uint (1500)) 
 }
 
 fn raw_read_frame(con: net.TcpConnection, timeout_ms: uint (1500)) ?(u8, u8, u32, String) {
-    let hdr = raw_read_exact(con, 9, timeout_ms) ?! return null
+    let hdr = raw_read_exact(con, 9, timeout_ms) ?? return null
     let len: uint = (hdr[0].to(uint) << 16) | (hdr[1].to(uint) << 8) | hdr[2].to(uint)
     let kind = hdr[3]
     let flags = hdr[4]
     let stream: u32 = ((hdr[5].to(u32) << 24) | (hdr[6].to(u32) << 16) | (hdr[7].to(u32) << 8) | hdr[8].to(u32)) & 0x7fffffff
-    let payload = len > 0 ? (raw_read_exact(con, len, timeout_ms) ?! return null) : ""
+    let payload = len > 0 ? (raw_read_exact(con, len, timeout_ms) ?? return null) : ""
     return (kind, flags, stream, payload)
 }
 
@@ -62,7 +62,7 @@ fn raw_connect_h2c(port: u16) ?net.TcpConnection {
     let got_ack = false
     let tries: uint = 0
     while tries < 8 && (!got_srv_settings || !got_ack) {
-        let f = raw_read_frame(con, 1000) ?! break
+        let f = raw_read_frame(con, 1000) ?? break
         let kind, flags, _, _ = f
         if kind == 4 && (flags & 1) == 0 {
             got_srv_settings = true
@@ -80,7 +80,7 @@ fn raw_connect_h2c(port: u16) ?net.TcpConnection {
 fn raw_wait_for_goaway(con: net.TcpConnection) ?u32 {
     let i: uint = 0
     while i < 16 {
-        let f = raw_read_frame(con, 1000) ?! return null
+        let f = raw_read_frame(con, 1000) ?? return null
         let kind, _, _, payload = f
         if kind == 7 && payload.bytes >= 8 {
             return u32.read_big_endian(payload.view(4, 4))
@@ -93,7 +93,7 @@ fn raw_wait_for_goaway(con: net.TcpConnection) ?u32 {
 fn raw_wait_for_rst(con: net.TcpConnection, expected_stream: u32) ?u32 {
     let i: uint = 0
     while i < 16 {
-        let f = raw_read_frame(con, 1000) ?! return null
+        let f = raw_read_frame(con, 1000) ?? return null
         let kind, _, stream, payload = f
         if kind == 3 && stream == expected_stream && payload.bytes == 4 {
             return u32.read_big_endian(payload.view(0, 4))
@@ -140,7 +140,7 @@ test "RFC 9113 HTTP/2 frame validation: stream 0, SETTINGS, WINDOW_UPDATE overfl
     defer srv.shutdown(1000)
 
     // 1. DATA on stream 0 -> GOAWAY(PROTOCOL_ERROR=1)
-    let c1 = raw_connect_h2c(port) ?! { assert(false) return }
+    let c1 = raw_connect_h2c(port) ?? { assert(false) return }
     let f1 = ByteBuffer.new(16)
     raw_write_frame(f1, 0, 0, 0, "abc")
     raw_send_all(c1, f1.view())
@@ -148,7 +148,7 @@ test "RFC 9113 HTTP/2 frame validation: stream 0, SETTINGS, WINDOW_UPDATE overfl
     c1.close() ! {}
 
     // 2. SETTINGS ACK with non-empty payload -> GOAWAY(FRAME_SIZE_ERROR=6)
-    let c2 = raw_connect_h2c(port) ?! { assert(false) return }
+    let c2 = raw_connect_h2c(port) ?? { assert(false) return }
     let f2 = ByteBuffer.new(16)
     raw_write_frame(f2, 4, 1, 0, "\x00\x00\x00\x00\x00\x00")
     raw_send_all(c2, f2.view())
@@ -156,7 +156,7 @@ test "RFC 9113 HTTP/2 frame validation: stream 0, SETTINGS, WINDOW_UPDATE overfl
     c2.close() ! {}
 
     // 3. SETTINGS_ENABLE_PUSH = 2 -> GOAWAY(PROTOCOL_ERROR=1)
-    let c3 = raw_connect_h2c(port) ?! { assert(false) return }
+    let c3 = raw_connect_h2c(port) ?? { assert(false) return }
     let f3 = ByteBuffer.new(16)
     raw_write_frame(f3, 4, 0, 0, "\x00\x02\x00\x00\x00\x02")
     raw_send_all(c3, f3.view())
@@ -164,7 +164,7 @@ test "RFC 9113 HTTP/2 frame validation: stream 0, SETTINGS, WINDOW_UPDATE overfl
     c3.close() ! {}
 
     // 4. Connection WINDOW_UPDATE overflow -> GOAWAY(FLOW_CONTROL_ERROR=3)
-    let c4 = raw_connect_h2c(port) ?! { assert(false) return }
+    let c4 = raw_connect_h2c(port) ?? { assert(false) return }
     let f4 = ByteBuffer.new(16)
     raw_write_frame(f4, 8, 0, 0, "\x7f\xff\xff\xff")
     raw_send_all(c4, f4.view())
@@ -172,7 +172,7 @@ test "RFC 9113 HTTP/2 frame validation: stream 0, SETTINGS, WINDOW_UPDATE overfl
     c4.close() ! {}
 
     // 5. PUSH_PROMISE from client -> GOAWAY(PROTOCOL_ERROR=1)
-    let c5 = raw_connect_h2c(port) ?! { assert(false) return }
+    let c5 = raw_connect_h2c(port) ?? { assert(false) return }
     let f5 = ByteBuffer.new(16)
     raw_write_frame(f5, 5, 4, 1, "\x00\x00\x00\x02")
     raw_send_all(c5, f5.view())
@@ -180,7 +180,7 @@ test "RFC 9113 HTTP/2 frame validation: stream 0, SETTINGS, WINDOW_UPDATE overfl
     c5.close() ! {}
 
     // 6. RST_STREAM on stream 0 -> GOAWAY(PROTOCOL_ERROR=1)
-    let c6 = raw_connect_h2c(port) ?! { assert(false) return }
+    let c6 = raw_connect_h2c(port) ?? { assert(false) return }
     let f6 = ByteBuffer.new(16)
     raw_write_frame(f6, 3, 0, 0, "\x00\x00\x00\x00")
     raw_send_all(c6, f6.view())
@@ -188,7 +188,7 @@ test "RFC 9113 HTTP/2 frame validation: stream 0, SETTINGS, WINDOW_UPDATE overfl
     c6.close() ! {}
 
     // 7. PING on stream != 0 -> GOAWAY(PROTOCOL_ERROR=1)
-    let c7 = raw_connect_h2c(port) ?! { assert(false) return }
+    let c7 = raw_connect_h2c(port) ?? { assert(false) return }
     let f7 = ByteBuffer.new(20)
     raw_write_frame(f7, 6, 0, 1, "12345678")
     raw_send_all(c7, f7.view())
@@ -196,7 +196,7 @@ test "RFC 9113 HTTP/2 frame validation: stream 0, SETTINGS, WINDOW_UPDATE overfl
     c7.close() ! {}
 
     // 8. Padded DATA frame succeeds cleanly; invalid padding fails with GOAWAY
-    let c8 = raw_connect_h2c(port) ?! { assert(false) return }
+    let c8 = raw_connect_h2c(port) ?? { assert(false) return }
     let f8 = ByteBuffer.new(128)
     let hdr_block = hpack_basic_grpc_req("/p.Test/Echo")
     raw_write_frame(f8, 1, 0x04, 1, hdr_block) // HEADERS END_HEADERS
@@ -211,10 +211,10 @@ test "RFC 9113 HTTP/2 frame validation: stream 0, SETTINGS, WINDOW_UPDATE overfl
     let got_data = false
     let i: uint = 0
     while i < 10 {
-        let rf = raw_read_frame(c8, 1000) ?! break
+        let rf = raw_read_frame(c8, 1000) ?? break
         let rkind, rflags, rstream, rpay = rf
         if rstream == 1 && rkind == 0 {
-            let dec = (grpc.decode_frame(rpay) !? null) ?! { assert(false) return }
+            let dec = (grpc.decode_frame(rpay) ! null) ?? { assert(false) return }
             let dmsg, _ = dec
             assert(dmsg == "ok:pad")
             got_data = true
@@ -238,7 +238,7 @@ test "RFC 7541 HPACK Huffman decoding, invalid padding/EOS rejection, and header
     defer srv.shutdown(1000)
 
     // 1. Valid RFC 7541 C.4.1 Huffman string: "www.example.com" = f1e3c2e5f23a6ba0ab90f4ff
-    let c1 = raw_connect_h2c(port) ?! { assert(false) return }
+    let c1 = raw_connect_h2c(port) ?? { assert(false) return }
     let h1 = ByteBuffer.new(128)
     h1.write(hpack_basic_grpc_req("/p.Hpack/Check"))
     // Literal without indexing, name "x-huff", Huffman-encoded value "www.example.com"
@@ -254,10 +254,10 @@ test "RFC 7541 HPACK Huffman decoding, invalid padding/EOS rejection, and header
     let got_huff = ""
     let i: uint = 0
     while i < 10 {
-        let rf = raw_read_frame(c1, 1000) ?! break
+        let rf = raw_read_frame(c1, 1000) ?? break
         let rkind, rflags, rstream, rpay = rf
         if rstream == 1 && rkind == 0 {
-            let dec = (grpc.decode_frame(rpay) !? null) ?! break
+            let dec = (grpc.decode_frame(rpay) ! null) ?? break
             let m, _ = dec
             got_huff = m
         }
@@ -268,7 +268,7 @@ test "RFC 7541 HPACK Huffman decoding, invalid padding/EOS rejection, and header
     c1.close() ! {}
 
     // 2. Invalid Huffman 8-bit 0xFF over-padding -> GOAWAY(COMPRESSION_ERROR=9)
-    let c2 = raw_connect_h2c(port) ?! { assert(false) return }
+    let c2 = raw_connect_h2c(port) ?? { assert(false) return }
     let h2 = ByteBuffer.new(128)
     h2.write(hpack_basic_grpc_req("/p.Hpack/Check"))
     h2.write_byte(0x00)
@@ -283,7 +283,7 @@ test "RFC 7541 HPACK Huffman decoding, invalid padding/EOS rejection, and header
     c2.close() ! {}
 
     // 3. Invalid Huffman EOS symbol (4 bytes of 0xFF) -> GOAWAY(COMPRESSION_ERROR=9)
-    let c3 = raw_connect_h2c(port) ?! { assert(false) return }
+    let c3 = raw_connect_h2c(port) ?? { assert(false) return }
     let h3 = ByteBuffer.new(128)
     h3.write(hpack_basic_grpc_req("/p.Hpack/Check"))
     h3.write_byte(0x00)
@@ -298,7 +298,7 @@ test "RFC 7541 HPACK Huffman decoding, invalid padding/EOS rejection, and header
     c3.close() ! {}
 
     // 4. HPACK dynamic table size update exceeding 4096 -> GOAWAY(COMPRESSION_ERROR=9)
-    let c4 = raw_connect_h2c(port) ?! { assert(false) return }
+    let c4 = raw_connect_h2c(port) ?? { assert(false) return }
     let h4 = ByteBuffer.new(32)
     // Dynamic table size update to 8192 (> 4096 default)
     h4.write_byte(0x3f) // 0x20 | 31
@@ -333,7 +333,7 @@ test "HTTP/2 receive flow-control backpressure, DATA after END_STREAM, and early
     }
 
     // 1. Backpressure: send 16384 bytes (fills entire stream window) while handler hasn't called recv()
-    let c1 = raw_connect_h2c(port) ?! { assert(false) return }
+    let c1 = raw_connect_h2c(port) ?? { assert(false) return }
     let out1 = ByteBuffer.new(20_000)
     raw_write_frame(out1, 1, 0x04, 1, hpack_basic_grpc_req("/p.Flow/Slow"))
     let chunk = "A".repeat(16_384)
@@ -344,7 +344,7 @@ test "HTTP/2 receive flow-control backpressure, DATA after END_STREAM, and early
     let unexpected_wu = false
     let rf = raw_read_frame(c1, 120)
     if isset(rf) {
-        let rkind, _, rstream, _ = rf ?! { assert(false) return }
+        let rkind, _, rstream, _ = rf ?? { assert(false) return }
         if rkind == 8 && rstream == 1 : unexpected_wu = true
     }
     assert(!unexpected_wu)
@@ -358,7 +358,7 @@ test "HTTP/2 receive flow-control backpressure, DATA after END_STREAM, and early
     c1.close() ! {}
 
     // 2. DATA after END_STREAM on half-closed stream -> RST_STREAM(STREAM_CLOSED=5)
-    let c2 = raw_connect_h2c(port) ?! { assert(false) return }
+    let c2 = raw_connect_h2c(port) ?? { assert(false) return }
     let gate2 = sync.Waker.new() ! { assert(false) return }
     srv.register_bidi_stream("/p.Flow/Hold", fn(stream: grpc.ServerStream) void !grpc.GrpcError {
         let _ = stream.recv() !>
@@ -373,7 +373,7 @@ test "HTTP/2 receive flow-control backpressure, DATA after END_STREAM, and early
     c2.close() ! {}
 
     // 3. Oversized 5-byte gRPC frame header rejected immediately without sending body
-    let c3 = raw_connect_h2c(port) ?! { assert(false) return }
+    let c3 = raw_connect_h2c(port) ?? { assert(false) return }
     let out3 = ByteBuffer.new(256)
     raw_write_frame(out3, 1, 0x04, 1, hpack_basic_grpc_req("/p.Flow/Unary"))
     // Claim 10 MiB payload (> 2048 limit) in 5-byte header + only 10 bytes of data
@@ -387,7 +387,7 @@ test "HTTP/2 receive flow-control backpressure, DATA after END_STREAM, and early
     let got_end = false
     let k: uint = 0
     while k < 10 {
-        let f = raw_read_frame(c3, 1000) ?! break
+        let f = raw_read_frame(c3, 1000) ?? break
         let fk, fl, fs, _ = f
         if fs == 1 && fk == 1 && (fl & 0x01) != 0 {
             got_end = true
@@ -411,33 +411,33 @@ test "Strict unary message counts, content-type validation, and client 1xx / inv
     defer srv.shutdown(1000)
 
     // 1. application/grpc-web -> HTTP 415
-    let c1 = raw_connect_h2c(port) ?! { assert(false) return }
+    let c1 = raw_connect_h2c(port) ?? { assert(false) return }
     let out1 = ByteBuffer.new(256)
     raw_write_frame(out1, 1, 0x05, 1, hpack_basic_grpc_req("/p.Strict/One", "application/grpc-web"))
     raw_send_all(c1, out1.view())
-    let f1 = raw_read_frame(c1, 1000) ?! { assert(false) return }
+    let f1 = raw_read_frame(c1, 1000) ?? { assert(false) return }
     let fk1, fl1, fs1, fp1 = f1
     assert(fk1 == 1 && fs1 == 1 && (fl1 & 0x01) != 0 && fp1.contains("415"))
     c1.close() ! {}
 
     // 2. 0-message unary request (HEADERS END_STREAM, no DATA) -> grpc-status 13 (INTERNAL)
-    let c2 = raw_connect_h2c(port) ?! { assert(false) return }
+    let c2 = raw_connect_h2c(port) ?? { assert(false) return }
     let out2 = ByteBuffer.new(256)
     raw_write_frame(out2, 1, 0x05, 1, hpack_basic_grpc_req("/p.Strict/One"))
     raw_send_all(c2, out2.view())
-    let f2 = raw_read_frame(c2, 1000) ?! { assert(false) return }
+    let f2 = raw_read_frame(c2, 1000) ?? { assert(false) return }
     let fk2, fl2, fs2, fp2 = f2
     assert(fk2 == 1 && fs2 == 1 && (fl2 & 0x01) != 0 && fp2.contains("13"))
     c2.close() ! {}
 
     // 3. 2-message unary request -> grpc-status 13 (INTERNAL)
-    let c3 = raw_connect_h2c(port) ?! { assert(false) return }
+    let c3 = raw_connect_h2c(port) ?? { assert(false) return }
     let out3 = ByteBuffer.new(256)
     raw_write_frame(out3, 1, 0x04, 1, hpack_basic_grpc_req("/p.Strict/One"))
     let two = (grpc.encode_frame("a") !!) + (grpc.encode_frame("b") !!)
     raw_write_frame(out3, 0, 0x01, 1, two)
     raw_send_all(c3, out3.view())
-    let f3 = raw_read_frame(c3, 1000) ?! { assert(false) return }
+    let f3 = raw_read_frame(c3, 1000) ?? { assert(false) return }
     let fk3, fl3, fs3, fp3 = f3
     assert(fk3 == 1 && fs3 == 1 && (fl3 & 0x01) != 0 && fp3.contains("13"))
     c3.close() ! {}
@@ -450,14 +450,14 @@ test "Strict unary message counts, content-type validation, and client 1xx / inv
     co fn() {
         let con = mock.accept(2000) ! return
         defer con.close() _
-        let _ = raw_read_exact(con, 24, 1000) ?! return // client preface
+        let _ = raw_read_exact(con, 24, 1000) ?? return // client preface
         let sbuf = ByteBuffer.new(16)
         raw_write_frame(sbuf, 4, 0, 0, "")
         raw_send_all(con, sbuf.view())
 
         let handled: uint = 0
         while handled < 3 {
-            let rf = raw_read_frame(con, 1500) ?! break
+            let rf = raw_read_frame(con, 1500) ?? break
             let kind, _, stream, _ = rf
             if kind == 4 {
                 let ack = ByteBuffer.new(9)

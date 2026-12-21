@@ -11,7 +11,7 @@ fn start_test_server() (grpc.GrpcServer, u16) {
     srv.register_unary("/test.Echo/Say", fn(ctx: grpc.CallContext, req: String) String !grpc.GrpcError {
         let req_id = ctx.metadata.get("x-req-id") ?? ""
         if req_id.bytes > 0 : ctx.set_header("x-resp-id", "ack-" + req_id)
-        let bin = ctx.metadata.get_bin("x-trace-bin") !? null
+        let bin = ctx.metadata.get_bin("x-trace-bin") ! null
         if isset(bin) : ctx.response_trailers.set_bin("x-trace-out-bin", bin + ":ok")
         ctx.set_trailer("x-trailer-note", "done")
         if (ctx.metadata.get("x-reply-gzip") ?? "") == "1" {
@@ -63,7 +63,7 @@ fn start_test_server() (grpc.GrpcServer, u16) {
     srv.register_client_stream("/test.Echo/StreamIn", fn(stream: grpc.ServerStream) String !grpc.GrpcError {
         let parts = Array[String]{}
         while true {
-            let msg = (stream.recv() !>) ?! break
+            let msg = (stream.recv() !>) ?? break
             parts.append(msg)
         }
         stream.set_trailer("x-received", parts.length.to_string())
@@ -74,7 +74,7 @@ fn start_test_server() (grpc.GrpcServer, u16) {
     srv.register_bidi_stream("/test.Echo/Chat", fn(stream: grpc.ServerStream) void !grpc.GrpcError {
         stream.send_header() !>
         while true {
-            let msg = (stream.recv() !>) ?! break
+            let msg = (stream.recv() !>) ?? break
             stream.send("bidi:" + msg) !>
         }
         stream.set_trailer("x-chat", "closed")
@@ -126,12 +126,12 @@ test "Server streaming, mid-stream error, client streaming, and true full-duplex
     assert((sh.get("x-stream-kind") ?? "") == "server")
     let received = Array[String]{}
     while true {
-        let msg = (ss.recv() ! { assert(false) return }) ?! break
+        let msg = (ss.recv() ! { assert(false) return }) ?? break
         received.append(msg)
     }
     assert(received.length == 4)
-    assert((received.get(0) !? "") == "item-0")
-    assert((received.get(3) !? "") == "item-3")
+    assert((received.get(0) ! "") == "item-0")
+    assert((received.get(3) ! "") == "item-3")
     assert((ss.trailers().get("x-count") ?? "") == "4")
 
     // 2. Server streaming with mid-stream error in trailers
@@ -314,7 +314,7 @@ test "Stream interceptor and client stream cancellation" {
     srv.register_bidi_stream("/test.Cancel/Hold", fn(stream: grpc.ServerStream) void !grpc.GrpcError {
         stream.send_header() !>
         while true {
-            let msg = (stream.recv() !>) ?! break
+            let msg = (stream.recv() !>) ?? break
             stream.send("got:" + msg) !>
         }
     })

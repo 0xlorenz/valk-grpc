@@ -45,8 +45,8 @@ test "Metadata case-insensitivity, multi-values, and binary -bin base64 headers"
 
     let tags = md.get_all("X-Tag")
     assert(tags.length == 2)
-    assert((tags.get(0) !? "") == "one")
-    assert((tags.get(1) !? "") == "two")
+    assert((tags.get(0) ! "") == "one")
+    assert((tags.get(1) ! "") == "two")
 
     // Binary metadata
     let raw_bin = "\x00\x01\x02\xffbinary\xfe"
@@ -59,8 +59,8 @@ test "Metadata case-insensitivity, multi-values, and binary -bin base64 headers"
     md.append_bin("payload-bin", "part2")
     let all_bin = md.get_all_bin("payload-bin") ! { assert(false) return }
     assert(all_bin.length == 2)
-    assert((all_bin.get(0) !? "") == "part1")
-    assert((all_bin.get(1) !? "") == "part2")
+    assert((all_bin.get(0) ! "") == "part1")
+    assert((all_bin.get(1) ! "") == "part2")
 
     // Invalid base64 fails cleanly
     md.set("bad-bin", "!!!not-base64!!!")
@@ -91,12 +91,12 @@ test "Percent encoding and decoding for grpc-message" {
 test "gRPC timeout formatting and parsing" {
     assert(grpc.format_timeout_ms(250) == "250m")
     assert(grpc.format_timeout_ms(5000) == "5000m")
-    assert((grpc.parse_timeout_ms("250m") !? 0) == 250)
-    assert((grpc.parse_timeout_ms("3S") !? 0) == 3000)
-    assert((grpc.parse_timeout_ms("2M") !? 0) == 120_000)
-    assert((grpc.parse_timeout_ms("1H") !? 0) == 3_600_000)
-    assert((grpc.parse_timeout_ms("1500u") !? 0) == 2)
-    assert((grpc.parse_timeout_ms("2500000n") !? 0) == 3)
+    assert((grpc.parse_timeout_ms("250m") ! 0) == 250)
+    assert((grpc.parse_timeout_ms("3S") ! 0) == 3000)
+    assert((grpc.parse_timeout_ms("2M") ! 0) == 120_000)
+    assert((grpc.parse_timeout_ms("1H") ! 0) == 3_600_000)
+    assert((grpc.parse_timeout_ms("1500u") ! 0) == 2)
+    assert((grpc.parse_timeout_ms("2500000n") ! 0) == 3)
 
     let invalid_failed = false
     grpc.parse_timeout_ms("10X") ! {
@@ -111,7 +111,7 @@ test "Length-prefixed framing, gzip compression, streaming reassembly, and max s
     assert(raw_frame.bytes == 5 + payload.bytes)
     assert(raw_frame[0] == 0)
 
-    let dec = (grpc.decode_frame(raw_frame, .identity) ! { assert(false) return }) ?! { assert(false) return }
+    let dec = (grpc.decode_frame(raw_frame, .identity) ! { assert(false) return }) ?? { assert(false) return }
     let msg, consumed = dec
     assert(msg == payload)
     assert(consumed == raw_frame.bytes)
@@ -121,7 +121,7 @@ test "Length-prefixed framing, gzip compression, streaming reassembly, and max s
     assert(gz_frame[0] == 1)
     assert(gz_frame.bytes < raw_frame.bytes)
 
-    let gz_dec = (grpc.decode_frame(gz_frame, .gzip) ! { assert(false) return }) ?! { assert(false) return }
+    let gz_dec = (grpc.decode_frame(gz_frame, .gzip) ! { assert(false) return }) ?? { assert(false) return }
     let gz_msg, gz_consumed = gz_dec
     assert(gz_msg == payload)
     assert(gz_consumed == gz_frame.bytes)
@@ -145,14 +145,14 @@ test "Length-prefixed framing, gzip compression, streaming reassembly, and max s
         fdec.push(combined.range(pos, take))
         pos += take
         while true {
-            let m = (fdec.next() ! { assert(false) return }) ?! break
+            let m = (fdec.next() ! { assert(false) return }) ?? break
             got.append(m)
         }
     }
     assert(!fdec.has_partial())
     assert(got.length == 2)
-    assert((got.get(0) !? "") == "first")
-    assert((got.get(1) !? "") == "second")
+    assert((got.get(0) ! "") == "first")
+    assert((got.get(1) ! "") == "second")
 
     // Max message size enforcement -> RESOURCE_EXHAUSTED
     let send_too_big = false
@@ -178,7 +178,7 @@ test "Zero-copy and buffer-reusing framing APIs (encode_frame_into, decode_frame
 
     // decode_frame_view returns zero-copy slice
     let vopt = grpc.decode_frame_view(frame_buf.view()) ! { assert(false) return }
-    let vtuple = vopt ?! { assert(false) return }
+    let vtuple = vopt ?? { assert(false) return }
     let view_slice, is_comp, vconsumed = vtuple
     assert(!is_comp)
     assert(vconsumed == written)
@@ -186,7 +186,7 @@ test "Zero-copy and buffer-reusing framing APIs (encode_frame_into, decode_frame
 
     // decode_frame_into writes directly into reusable ByteBuffer
     let out = ByteBuffer.new(32)
-    let consumed = (grpc.decode_frame_into(frame_buf.view(), out, .identity) ! { assert(false) return }) ?! { assert(false) return }
+    let consumed = (grpc.decode_frame_into(frame_buf.view(), out, .identity) ! { assert(false) return }) ?? { assert(false) return }
     assert(consumed == written)
     assert(out.view().equals(payload))
 
@@ -194,12 +194,12 @@ test "Zero-copy and buffer-reusing framing APIs (encode_frame_into, decode_frame
     let gz_buf = ByteBuffer.new(64)
     let gz_written = grpc.encode_frame_into(payload, gz_buf, .gzip) ! { assert(false) return }
     assert(gz_written < written)
-    let gz_vtuple = (grpc.decode_frame_view(gz_buf.view()) ! { assert(false) return }) ?! { assert(false) return }
+    let gz_vtuple = (grpc.decode_frame_view(gz_buf.view()) ! { assert(false) return }) ?? { assert(false) return }
     let _, gz_flag, gz_vlen = gz_vtuple
     assert(gz_flag && gz_vlen == gz_written)
 
     out.clear()
-    let gz_consumed = (grpc.decode_frame_into(gz_buf.view(), out, .gzip) ! { assert(false) return }) ?! { assert(false) return }
+    let gz_consumed = (grpc.decode_frame_into(gz_buf.view(), out, .gzip) ! { assert(false) return }) ?? { assert(false) return }
     assert(gz_consumed == gz_written)
     assert(out.view().equals(payload))
 
@@ -242,8 +242,8 @@ test "Metadata validation, comma-joined/unpadded -bin, content-type check, and p
     assert(first == "hi")
     let all = md.get_all_bin("x-data-bin") ! { assert(false) return }
     assert(all.length == 2)
-    assert((all.get(0) !? "") == "hi")
-    assert((all.get(1) !? "") == "ok")
+    assert((all.get(0) ! "") == "hi")
+    assert((all.get(1) ! "") == "ok")
 
     // Metadata value safety validation
     assert(grpc.is_valid_metadata_value("Bearer abc.123-xyz"))
@@ -282,7 +282,7 @@ test "Metadata validation, comma-joined/unpadded -bin, content-type check, and p
     copts.append_bin_header("x-b", "p2")
     assert(copts.get_metadata().get_all("x-m").length == 2)
     let cb = copts.get_metadata().get_all_bin("x-b") ! { assert(false) return }
-    assert(cb.length == 2 && (cb.get(1) !? "") == "p2")
+    assert(cb.length == 2 && (cb.get(1) ! "") == "p2")
 
     let ctx = grpc.CallContext {}
     ctx.append_header("x-h", "a")
@@ -292,9 +292,9 @@ test "Metadata validation, comma-joined/unpadded -bin, content-type check, and p
     ctx.append_trailer("x-t", "d")
     ctx.set_bin_trailer("x-tb", "\x03\x04")
     assert(ctx.response_headers.get_all("x-h").length == 2)
-    assert((ctx.response_headers.get_bin("x-hb-bin") !? null ?? "") == "\x01\x02")
+    assert((ctx.response_headers.get_bin("x-hb-bin") ! null ?? "") == "\x01\x02")
     assert(ctx.response_trailers.get_all("x-t").length == 2)
-    assert((ctx.response_trailers.get_bin("x-tb-bin") !? null ?? "") == "\x03\x04")
+    assert((ctx.response_trailers.get_bin("x-tb-bin") ! null ?? "") == "\x03\x04")
 }
 
 test "Health protobuf wire codec and GrpcServer introspection / call_unary guards" {
@@ -303,22 +303,22 @@ test "Health protobuf wire codec and GrpcServer introspection / call_unary guard
     assert(grpc.HealthStatus.not_serving.status_name() == "NOT_SERVING")
     assert(grpc.HealthStatus.service_unknown.status_name() == "SERVICE_UNKNOWN")
     assert(grpc.encode_health_check_request("") == "")
-    assert((grpc.decode_health_check_request("") !? "err") == "")
+    assert((grpc.decode_health_check_request("") ! "err") == "")
     let hreq = grpc.encode_health_check_request("demo.Greeter")
-    assert((grpc.decode_health_check_request(hreq) !? "") == "demo.Greeter")
+    assert((grpc.decode_health_check_request(hreq) ! "") == "demo.Greeter")
 
     let hres_srv = grpc.encode_health_check_response(.serving)
-    assert((grpc.decode_health_check_response(hres_srv) !? .unknown) == .serving)
+    assert((grpc.decode_health_check_response(hres_srv) ! .unknown) == .serving)
     let hres_ns = grpc.encode_health_check_response(.not_serving)
-    assert((grpc.decode_health_check_response(hres_ns) !? .unknown) == .not_serving)
+    assert((grpc.decode_health_check_response(hres_ns) ! .unknown) == .not_serving)
     let hres_unk = grpc.encode_health_check_response(.unknown)
     assert(hres_unk == "")
-    assert((grpc.decode_health_check_response(hres_unk) !? .serving) == .unknown)
+    assert((grpc.decode_health_check_response(hres_unk) ! .serving) == .unknown)
 
     // Unknown fields skipped cleanly in HealthCheckRequest / Response
     // field 2 varint (0x10 0x2A) + field 1 string "svc" (0x0A 0x03 "svc")
     let with_unknown = "\x10\x2a\x0a\x03svc"
-    assert((grpc.decode_health_check_request(with_unknown) !? "") == "svc")
+    assert((grpc.decode_health_check_request(with_unknown) ! "") == "svc")
 
     // GrpcServer introspection
     let srv = grpc.GrpcServer.new()

@@ -180,7 +180,7 @@ class HealthWatcher {
 
     /// Returns the registered serving status for `service`, or `null` if unknown.
     + fn get_serving_status(service: String) ?HealthStatus {
-        return this.statuses.get(service) !? null
+        return this.statuses.get(service) ! null
     }
 
     /// Marks all registered services as `HealthStatus.not_serving` and notifies all watchers.
@@ -217,7 +217,7 @@ class HealthWatcher {
                 self.remove_watcher(watcher)
             }
 
-            let last_sent = self.statuses.get(service) !? HealthStatus.service_unknown
+            let last_sent = self.statuses.get(service) ! HealthStatus.service_unknown
             stream.send(encode_health_check_response(last_sent)) !>
 
             while !stream.is_cancelled() {
@@ -231,7 +231,7 @@ class HealthWatcher {
                 }
                 if stream.is_cancelled() : return
                 if ctx.is_expired() : throw err(.deadline_exceeded, "RPC deadline exceeded")
-                let current = self.statuses.get(service) !? HealthStatus.service_unknown
+                let current = self.statuses.get(service) ! HealthStatus.service_unknown
                 if current != last_sent {
                     stream.send(encode_health_check_response(current)) !>
                     last_sent = current

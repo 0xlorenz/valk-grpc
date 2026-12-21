@@ -36,7 +36,7 @@ use valk.crypto
     + fn get(key: String) ?String {
         let lower = key.lower()
         each this.keys as k, i {
-            if k == lower : return this.values.get(i) !? null
+            if k == lower : return this.values.get(i) ! null
         }
         return null
     }
@@ -103,7 +103,7 @@ use valk.crypto
     /// Returns the decoded binary value for a `-bin` key, or `null` when absent.
     + fn get_bin(key: String) ?String !GrpcError {
         let k = normalize_bin_key(key)
-        let raw = this.get(k) ?! return null
+        let raw = this.get(k) ?? return null
         if raw.contains(",") {
             let parts = raw.split(",")
             each parts as part {
@@ -132,7 +132,7 @@ use valk.crypto
         return out
     }
 
-    fn _next(index: uint) (String, String) !IterError {
+    fn _each_next(index: uint) (String, String) !IterError {
         let k = this.keys.get(index) ! throw .end
         let v = this.values.get(index) ! throw .end
         return (v, k)

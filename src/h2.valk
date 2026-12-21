@@ -58,8 +58,7 @@ fn grpc_h2_alpn_select(ssl: ptr, out: *ptr, length: *u8, input: ptr, size: u32, 
 }
 
 fn enable_h2_server_alpn(ctx: atomic net.SslServerContext) {
-    @unsafe
-    SSL_CTX_set_alpn_select_cb(ctx.ctx.@cast(ptr), grpc_h2_alpn_select, null)
+    @unsafe : SSL_CTX_set_alpn_select_cb(ctx.ctx.@cast(ptr), grpc_h2_alpn_select, null)
 }
 
 fn h2_fragment_bounds(kind: u8, flags: u8, payload: local &[u8]) (uint, uint) !GrpcError {
@@ -335,7 +334,7 @@ fn h2_peek_frame(data: local &[u8], pos: uint, max_frame_size: uint) ?(u8, u8, u
 
 fn h2_try_read_frame(buf: ByteBuffer, max_frame_size: uint) ?H2Frame !GrpcError {
     let view = buf.view()
-    let hdr = (h2_peek_frame(view, 0, max_frame_size) !>) ?! return null
+    let hdr = (h2_peek_frame(view, 0, max_frame_size) !>) ?? return null
     let kind, flags, stream, len = hdr
     let payload = len > 0 ? view.view(9, len).to_string() : ""
     buf.clear_until(9 + len)

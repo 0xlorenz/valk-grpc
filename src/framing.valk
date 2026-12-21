@@ -222,14 +222,14 @@ use valk.compress
 
     /// Extracts the next complete message, or returns `null` if more bytes are needed.
     + fn next() ?String !GrpcError {
-        let pair = (this.next_consumed() !>) ?! return null
+        let pair = (this.next_consumed() !>) ?? return null
         let msg, _ = pair
         return msg
     }
 
     fn next_consumed() ?(String, uint) !GrpcError {
         let decoded = decode_frame(this.buf.view(), this.compression, this.max_size) !>
-        let pair = decoded ?! return null
+        let pair = decoded ?? return null
         let msg, consumed = pair
         this.buf.clear_until(consumed)
         if this.buf.length == 0 && this.buf.size > 65_536 {
@@ -246,7 +246,7 @@ use valk.compress
     }
 
     fn next_into_consumed(out: ByteBuffer) ?uint !GrpcError {
-        let consumed = (decode_frame_into(this.buf.view(), out, this.compression, this.max_size) !>) ?! return null
+        let consumed = (decode_frame_into(this.buf.view(), out, this.compression, this.max_size) !>) ?? return null
         this.buf.clear_until(consumed)
         if this.buf.length == 0 && this.buf.size > 65_536 {
             this.buf.shrink_capacity(4096)

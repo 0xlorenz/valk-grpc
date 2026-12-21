@@ -56,7 +56,7 @@ class MyGreeter is GreeterService {
     + fn collect_names(stream: grpc.TypedServerStream[HelloRequest, HelloReply]) HelloReply !grpc.GrpcError {
         let names = Array[String]{}
         while true {
-            let req = (stream.recv() !>) ?! break
+            let req = (stream.recv() !>) ?? break
             names.append(req.name)
         }
         return HelloReply { message: names.join(\", \"), count: names.length.to(i32) }
@@ -65,7 +65,7 @@ class MyGreeter is GreeterService {
     + fn chat(stream: grpc.TypedServerStream[HelloRequest, HelloReply]) void !grpc.GrpcError {
         let n: i32 = 0
         while true {
-            let req = (stream.recv() !>) ?! break
+            let req = (stream.recv() !>) ?? break
             n++
             stream.send(HelloReply { message: \"echo:\" + req.name, count: n }) !>
         }
@@ -104,7 +104,7 @@ fn main() {
     let ss = stub.stream_greetings(HelloRequest { name: \"World\" }) ! panic(E.to_string())
     let scount: i32 = 0
     while true {
-        let item = (ss.recv() ! panic(E.to_string())) ?! break
+        let item = (ss.recv() ! panic(E.to_string())) ?? break
         scount++
         assert(item.count == scount && item.message == \"Hi World #\" + scount.to_string())
     }
@@ -120,10 +120,10 @@ fn main() {
     // 4. Bidi streaming
     let bs = stub.chat() ! panic(E.to_string())
     bs.send(HelloRequest { name: \"one\" }) ! panic(E.to_string())
-    let b1 = (bs.recv() ! panic(E.to_string())) ?! panic(\"expected b1\")
+    let b1 = (bs.recv() ! panic(E.to_string())) ?? panic(\"expected b1\")
     assert(b1.message == \"echo:one\" && b1.count == 1)
     bs.send(HelloRequest { name: \"two\" }) ! panic(E.to_string())
-    let b2 = (bs.recv() ! panic(E.to_string())) ?! panic(\"expected b2\")
+    let b2 = (bs.recv() ! panic(E.to_string())) ?? panic(\"expected b2\")
     assert(b2.message == \"echo:two\" && b2.count == 2)
     bs.close_send() ! panic(E.to_string())
     let bend = bs.recv() ! panic(E.to_string())
