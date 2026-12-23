@@ -203,3 +203,7 @@ let reply = grpc_server.call_unary(&call)
 - `make test` runs unit, RFC 9113/HPACK protocol, HTTP/2 loopback (`h2c`, TLS `h2`, mTLS), HTTP adapter, and `valk-protoc --grpc` end-to-end tests
 - `make example` runs the runnable example
 - `make docs` regenerates `docs/api.md` and `docs/api-full.md`
+
+## License
+
+[MIT](LICENSE).
