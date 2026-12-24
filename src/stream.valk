@@ -1,7 +1,66 @@
 use valk.crypto
 use valk.http
 use valk.net
+use valk.random
+use valk.sync
 use valk.time
+
+/// Retry configuration for unary client RPCs with exponential backoff and jitter.
++ class RetryPolicy {
+    /// Maximum total attempts including the initial attempt (`<= 1` disables retries).
+    + max_attempts: uint (1)
+    /// Delay before the first retry in milliseconds.
+    + initial_backoff_ms: uint (100)
+    /// Upper bound for backoff delay in milliseconds.
+    + max_backoff_ms: uint (5_000)
+    /// Exponential multiplier applied to backoff after each retry attempt.
+    + backoff_multiplier: float (2.0)
+    /// Symmetric random jitter factor in `0.0..=1.0` applied to backoff delays.
+    + jitter: float (0.2)
+    /// Status codes eligible for retry. When `null`, defaults to `UNAVAILABLE` and `RESOURCE_EXHAUSTED`.
+    + retryable_codes: ?Array[StatusCode] (null)
+
+    /// Returns true if `code` is retryable under this policy.
+    + fn is_retryable(code: StatusCode) bool {
+        let codes = this.retryable_codes
+        if !isset(codes) {
+            return code == .unavailable || code == .resource_exhausted
+        }
+        each codes as c {
+            if c == code : return true
+        }
+        return false
+    }
+
+    /// Computes the backoff delay in milliseconds for retry index `attempt` (0 = first retry).
+    + fn backoff_ms(attempt: uint) uint {
+        let base = this.initial_backoff_ms.to(float)
+        if base <= 0.0 : return 0
+        let mult = this.backoff_multiplier > 1.0 ? this.backoff_multiplier : 1.0
+        let max_b = this.max_backoff_ms > 0 ? this.max_backoff_ms.to(float) : base
+        let delay = base
+        let i: uint = 0
+        while i < attempt {
+            delay *= mult
+            if delay >= max_b {
+                delay = max_b
+                break
+            }
+            i++
+        }
+        if delay > max_b : delay = max_b
+        let j = this.jitter
+        if j > 0.0 {
+            if j > 1.0 : j = 1.0
+            // Scale by [1 - j, 1 + j]
+            let factor = 1.0 - j + (random.fraction() * 2.0 * j)
+            delay *= factor
+            if delay < 0.0 : delay = 0.0
+            if delay > max_b : delay = max_b
+        }
+        return delay.to(uint)
+    }
+}
 
 /// Per-RPC client call configuration.
 + class CallOptions {
@@ -9,12 +68,16 @@ use valk.time
     + metadata: ?Metadata (null)
     /// Per-call deadline in milliseconds (0 uses client default or no deadline).
     + timeout_ms: uint (0)
-    /// Request message compression algorithm (`identity` or `gzip`).
+    /// Request message compression algorithm (`identity`, `gzip`, `deflate`, or `zstd`).
     + compression: Compression (.identity)
     /// Overrides the client's maximum incoming message size (0 uses client default).
     + max_recv_size: uint (0)
     /// Overrides the client's maximum outgoing message size (0 uses client default).
     + max_send_size: uint (0)
+    /// Optional cooperative cancellation token; cancelling sends HTTP/2 `RST_STREAM(CANCEL)`.
+    + cancel: ?sync.CancelToken (null)
+    /// Optional unary retry policy override (overrides `ClientOptions.retry_policy`).
+    + retry_policy: ?RetryPolicy (null)
 
     /// Returns `metadata`, allocating an empty `Metadata` if unset.
     + fn get_metadata() Metadata {
@@ -62,7 +125,7 @@ use valk.time
     + method: String ("")
     /// Monotonic deadline timestamp in milliseconds (0 means no deadline).
     + deadline_ms: uint (0)
-    /// Compression used for outgoing response messages (falls back to `identity` if client does not accept gzip).
+    /// Compression used for outgoing response messages (falls back to `identity` if client does not accept it).
     + compression: Compression (.identity)
 
     _authority: String ("")
@@ -72,8 +135,10 @@ use valk.time
     _response_headers: ?Metadata (null)
     _response_trailers: ?Metadata (null)
     _http_req: ?http.Request (null)
-    _client_accepts_gzip: bool (false)
-    _gzip_checked: bool (false)
+    _client_accepts_mask: u8 (COMP_MASK_IDENTITY)
+    _accept_checked: bool (false)
+    _cancelled: bool (false)
+    _cancel_token: ?sync.CancelToken (null)
 
     /// Request `:authority` header value.
     + get authority: String {
@@ -97,17 +162,76 @@ use valk.time
         return this._peer_address
     }
 
-    /// Whether the client advertised `gzip` in `grpc-accept-encoding`.
-    + get client_accepts_gzip: bool {
-        if !this._gzip_checked {
-            this._gzip_checked = true
+    fn ensure_accept_mask() u8 {
+        if !this._accept_checked {
+            this._accept_checked = true
             let req = this._http_req
             if isset(req) {
                 let enc = req.header("grpc-accept-encoding") ! ""
-                if enc.bytes > 0 : this._client_accepts_gzip = accepts_gzip(enc)
+                if enc.bytes > 0 : this._client_accepts_mask = parse_accept_encoding_mask(enc)
             }
         }
-        return this._client_accepts_gzip
+        return this._client_accepts_mask
+    }
+
+    /// Whether the client advertised `gzip` in `grpc-accept-encoding`.
+    + get client_accepts_gzip: bool {
+        return (this.ensure_accept_mask() & COMP_MASK_GZIP) != 0
+    }
+
+    /// Returns true if the client advertised support for `c` in `grpc-accept-encoding`.
+    + fn client_accepts_compression(c: Compression) bool {
+        if c == .identity : return true
+        return (this.ensure_accept_mask() & compression_mask_bit(c)) != 0
+    }
+
+    /// Returns true if the client cancelled the RPC or the call has ended.
+    + fn is_cancelled() bool {
+        if this._cancelled : return true
+        let tok = this._cancel_token
+        return isset(tok) && tok.is_cancelled()
+    }
+
+    /// Cooperative cancellation token cancelled automatically when the client cancels the
+    /// stream, the connection closes, or the RPC finishes.
+    + get cancel_token: sync.CancelToken {
+        let tok = this._cancel_token
+        if isset(tok) : return tok
+        let created = sync.CancelToken.new() ! panic("Failed to allocate CancelToken")
+        if this._cancelled : created.cancel()
+        this._cancel_token = created
+        return created
+    }
+
+    fn mark_cancelled() {
+        this._cancelled = true
+        let tok = this._cancel_token
+        if isset(tok) : tok.cancel()
+    }
+
+    /// Builds `CallOptions` for a downstream RPC propagating this call's remaining deadline
+    /// and a linked child `sync.CancelToken`.
+    + fn propagate_options(base: ?CallOptions (null)) CallOptions {
+        let opts = CallOptions {}
+        if isset(base) {
+            let md = base.metadata
+            if isset(md) : opts.metadata = md.copy()
+            opts.timeout_ms = base.timeout_ms
+            opts.compression = base.compression
+            opts.max_recv_size = base.max_recv_size
+            opts.max_send_size = base.max_send_size
+            opts.retry_policy = base.retry_policy
+        }
+        if this.deadline_ms > 0 {
+            let rem = this.remaining_ms()
+            let eff = rem > 0 ? rem : 1
+            if opts.timeout_ms == 0 || eff < opts.timeout_ms {
+                opts.timeout_ms = eff
+            }
+        }
+        let parent = this.cancel_token
+        opts.cancel = parent.child() ! parent
+        return opts
     }
 
     /// Incoming request metadata (headers).

@@ -257,6 +257,11 @@ fn h2_encode_ping(out: ByteBuffer, payload: local &[u8], ack: bool) {
     }
 }
 
+fn h2_encode_ping_u64(out: ByteBuffer, value: u64, ack: bool) {
+    h2_write_frame_header(out, 8, H2_PING, ack ? H2_FLAG_ACK : 0, 0)
+    out.write_u64_be(value)
+}
+
 fn h2_encode_settings_ack(out: ByteBuffer) {
     h2_write_frame_header(out, 0, H2_SETTINGS, H2_FLAG_ACK, 0)
 }

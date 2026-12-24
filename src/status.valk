@@ -197,9 +197,165 @@ extend StatusCode {
         if msg.bytes == 0 : return this.code.status_name()
         return "%{this.code.status_name()}: %{msg}"
     }
+
+    /// Returns a copy of this error with `details` encoded as a standard `google.rpc.Status`
+    /// binary payload (`grpc-status-details-bin`).
+    + fn with_rich_details(details: Array[StatusDetail]) GrpcError {
+        let rs = RichStatus {
+            code: this.code
+            message: this.message
+            details: details
+        }
+        return GrpcError.from_status(this.code, this.message, rs.encode())
+    }
+
+    /// Decodes `google.rpc.Status` detail entries from `this.details` (`grpc-status-details-bin`).
+    /// Returns an empty array when `this.details` is empty.
+    + fn rich_details() Array[StatusDetail] !GrpcError {
+        if this.details.bytes == 0 : return Array[StatusDetail].new()
+        let rs = RichStatus.decode(this.details) !>
+        return rs.details
+    }
 }
 
 /// Shorthand constructor for a `GrpcError` from a `StatusCode` and optional message/details.
 + fn err(code: StatusCode, message: String (""), details: String ("")) GrpcError {
     return GrpcError.from_status(code, message, details)
+}
+
+/// A typed error detail entry (`google.protobuf.Any`) carried inside `google.rpc.Status`.
++ struct StatusDetail {
+    /// Type URL identifying the protobuf message in `value` (e.g. `"type.googleapis.com/google.rpc.ErrorInfo"`).
+    + type_url: String ("")
+    /// Serialized protobuf wire bytes for the detail payload.
+    + value: String ("")
+}
+
+/// Standard `google.rpc.Status` payload encoded in `grpc-status-details-bin`.
++ class RichStatus {
+    /// gRPC status code.
+    + code: StatusCode (.ok)
+    /// Human-readable error message.
+    + message: String ("")
+    /// Attached structured error details (`google.protobuf.Any`).
+    + details: Array[StatusDetail] (.{})
+
+    /// Appends a structured detail entry.
+    + fn add_detail(type_url: String, value: String) {
+        this.details.append(StatusDetail { type_url: type_url, value: value })
+    }
+
+    /// Encodes this `google.rpc.Status` message into `out`, returning bytes written.
+    + fn encode_into(out: ByteBuffer) uint {
+        let start = out.length
+        let code_i32 = this.code.to(i32)
+        if code_i32 != 0 {
+            out.write_byte(0x08) // field 1: int32 code
+            pb_write_varint(out, code_i32.to(u64))
+        }
+        if this.message.bytes > 0 {
+            out.write_byte(0x12) // field 2: string message
+            pb_write_varint(out, this.message.bytes.to(u64))
+            out.write(this.message)
+        }
+        let any_buf = ByteBuffer.new(0)
+        each this.details as det {
+            any_buf.clear()
+            if det.type_url.bytes > 0 {
+                any_buf.write_byte(0x0A) // Any.type_url = 1
+                pb_write_varint(any_buf, det.type_url.bytes.to(u64))
+                any_buf.write(det.type_url)
+            }
+            if det.value.bytes > 0 {
+                any_buf.write_byte(0x12) // Any.value = 2
+                pb_write_varint(any_buf, det.value.bytes.to(u64))
+                any_buf.write(det.value)
+            }
+            out.write_byte(0x1A) // field 3: repeated google.protobuf.Any details
+            pb_write_varint(out, any_buf.length.to(u64))
+            if any_buf.length > 0 : out.write(any_buf.view())
+        }
+        return out.length - start
+    }
+
+    /// Encodes this `google.rpc.Status` message to protobuf wire bytes.
+    + fn encode() String {
+        let out = ByteBuffer.new(64)
+        this.encode_into(out)
+        return out.into_string()
+    }
+
+    /// Decodes protobuf wire bytes of a `google.rpc.Status` message.
+    + static fn decode(data: local &[u8]) SELF !GrpcError {
+        let rs = SELF {}
+        let pos: uint = 0
+        while pos < data.length {
+            let tag, next = pb_read_varint(data, pos) !>
+            pos = next
+            let field_num = tag >> 3
+            let wire_type = tag & 0x07
+            if field_num == 1 && wire_type == 0 {
+                let v, after = pb_read_varint(data, pos) !>
+                rs.code = status_code_from_int(v.to(i32))
+                pos = after
+            } else if field_num == 2 && wire_type == 2 {
+                let len_u64, after_len = pb_read_varint(data, pos) !>
+                if len_u64 > (data.length - after_len).to(u64) {
+                    throw err(.invalid_argument, "Truncated google.rpc.Status.message")
+                }
+                let len = len_u64.to(uint)
+                rs.message = data.view(after_len, len).to_string()
+                pos = after_len + len
+            } else if field_num == 3 && wire_type == 2 {
+                let len_u64, after_len = pb_read_varint(data, pos) !>
+                if len_u64 > (data.length - after_len).to(u64) {
+                    throw err(.invalid_argument, "Truncated google.rpc.Status.details")
+                }
+                let len = len_u64.to(uint)
+                let det = decode_pb_any(data.view(after_len, len)) !>
+                rs.details.append(det)
+                pos = after_len + len
+            } else {
+                pos = pb_skip_field(data, pos, wire_type) !>
+            }
+        }
+        return rs
+    }
+
+    /// Converts this `RichStatus` into a `GrpcError` with `details` populated.
+    + fn to_error() GrpcError {
+        return GrpcError.from_status(this.code, this.message, this.encode())
+    }
+}
+
+fn decode_pb_any(data: local &[u8]) StatusDetail !GrpcError {
+    let type_url = ""
+    let value = ""
+    let pos: uint = 0
+    while pos < data.length {
+        let tag, next = pb_read_varint(data, pos) !>
+        pos = next
+        let field_num = tag >> 3
+        let wire_type = tag & 0x07
+        if field_num == 1 && wire_type == 2 {
+            let len_u64, after_len = pb_read_varint(data, pos) !>
+            if len_u64 > (data.length - after_len).to(u64) {
+                throw err(.invalid_argument, "Truncated google.protobuf.Any.type_url")
+            }
+            let len = len_u64.to(uint)
+            type_url = data.view(after_len, len).to_string()
+            pos = after_len + len
+        } else if field_num == 2 && wire_type == 2 {
+            let len_u64, after_len = pb_read_varint(data, pos) !>
+            if len_u64 > (data.length - after_len).to(u64) {
+                throw err(.invalid_argument, "Truncated google.protobuf.Any.value")
+            }
+            let len = len_u64.to(uint)
+            value = data.view(after_len, len).to_string()
+            pos = after_len + len
+        } else {
+            pos = pb_skip_field(data, pos, wire_type) !>
+        }
+    }
+    return StatusDetail { type_url: type_url, value: value }
 }

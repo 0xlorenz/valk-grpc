@@ -35,7 +35,7 @@ fn take_grpc_resp_buf() ByteBuffer {
 
 fn give_grpc_resp_buf(buf: ByteBuffer) {
     buf.clear()
-    if buf.size <= 4096 && grpc_resp_buf_pool.length < 64 {
+    if buf.size <= 65_536 && grpc_resp_buf_pool.length < 64 {
         grpc_resp_buf_pool.append(buf)
     }
 }
@@ -176,10 +176,11 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
 
     /// Sends one length-prefixed response message to the client.
     + fn send(payload: local &[u8]) !GrpcError {
-        if this.cancelled : throw err(.cancelled, "Stream cancelled")
+        if this.is_cancelled() : throw err(.cancelled, "Stream cancelled")
         if this.ctx.is_expired() : throw err(.deadline_exceeded, "RPC deadline exceeded")
         let comp = this.effective_compression()
-        let frame_buf = ByteBuffer.new(comp == .identity ? (5 + payload.length) : 64)
+        let frame_buf = take_grpc_resp_buf()
+        defer give_grpc_resp_buf(frame_buf)
         encode_frame_into(payload, frame_buf, comp, this.max_send_size) !>
         if !this.headers_sent {
             this.conn.send_response_headers(this, false) !>
@@ -199,19 +200,20 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
 
     /// Returns true if the client cancelled the stream or the connection closed.
     + fn is_cancelled() bool {
-        return this.cancelled || this.conn.closed
+        return this.cancelled || this.conn.closed || this.ctx.is_cancelled()
     }
 
     fn effective_compression() Compression {
-        if this.conn.server.enable_gzip && this.ctx.compression == .gzip && this.ctx.client_accepts_gzip {
-            return .gzip
+        let comp = this.ctx.compression
+        if comp != .identity && this.conn.server.is_compression_enabled(comp) && this.ctx.client_accepts_compression(comp) {
+            return comp
         }
         return .identity
     }
 
     fn wake_window_waiters() {
         while this.send_window_waiters.length > 0 {
-            let w = this.send_window_waiters.pop_first() ! break
+            let w = this.send_window_waiters.pop_last() ! break
             w.wake()
         }
     }
@@ -249,6 +251,12 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
     + write_timeout_ms: uint (5_000)
     /// Advertise gzip compression support in `grpc-accept-encoding`.
     + enable_gzip: bool (true)
+    /// Advertise deflate (zlib) compression support in `grpc-accept-encoding`.
+    + enable_deflate: bool (true)
+    /// Advertise zstd compression support in `grpc-accept-encoding`.
+    + enable_zstd: bool (true)
+    /// Accept `application/grpc-web` and `application/grpc-web-text` requests in `handle_http` / `handle_http_direct`.
+    + enable_grpc_web: bool (false)
 
     - methods: Map[RegisteredMethod] (.{})
     - method_entries: Array[MethodEntry] (.{})
@@ -355,6 +363,37 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
         let svc = health ?? HealthService.new()
         svc.register(this)
         return svc
+    }
+
+    /// Registers the standard gRPC Server Reflection service (`grpc.reflection.v1.ServerReflection`
+    /// and `grpc.reflection.v1alpha.ServerReflection`) on this server.
+    + fn register_reflection_service(reflection: ?ReflectionService (null)) ReflectionService {
+        let svc = reflection ?? ReflectionService.new()
+        svc.register(this)
+        return svc
+    }
+
+    fn is_compression_enabled(c: Compression) bool {
+        return match c : bool {
+            .identity => true
+            .gzip => this.enable_gzip
+            .deflate => this.enable_deflate
+            .zstd => this.enable_zstd
+        }
+    }
+
+    fn accepted_encodings() String {
+        let g = this.enable_gzip
+        let d = this.enable_deflate
+        let z = this.enable_zstd
+        if g && d && z : return "identity,gzip,deflate,zstd"
+        if g && d : return "identity,gzip,deflate"
+        if g && z : return "identity,gzip,zstd"
+        if d && z : return "identity,deflate,zstd"
+        if g : return "identity,gzip"
+        if d : return "identity,deflate"
+        if z : return "identity,zstd"
+        return "identity"
     }
 
     /// Sets an optional fallback stream handler invoked for unregistered method paths
@@ -542,20 +581,20 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
             return unary_error(err(.unimplemented, "Streaming RPCs require GrpcServer.start()"), null)
         }
 
-        let accepted = this.enable_gzip ? "identity,gzip" : "identity"
+        let accepted = this.accepted_encodings()
         let req_comp = Compression.identity
         if encoding.length > 0 {
-            req_comp = compression_from_name(encoding.to_string()) ! {
+            req_comp = compression_from_name(encoding) ! {
                 return unary_error(E, null, accepted)
             }
-            if req_comp == .gzip && !this.enable_gzip {
-                return unary_error(err(.unimplemented, "gzip compression disabled on server"), null, accepted)
+            if req_comp != .identity && !this.is_compression_enabled(req_comp) {
+                return unary_error(err(.unimplemented, "%{compression_name(req_comp)} compression disabled on server"), null, accepted)
             }
         }
 
         let deadline_ms: uint = 0
         if timeout.length > 0 {
-            let ms = parse_timeout_ms(timeout.to_string()) ! {
+            let ms = parse_timeout_ms(timeout) ! {
                 return unary_error(E, null)
             }
             deadline_ms = time.mono_ms() + ms
@@ -570,8 +609,8 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
             _http_req: http_request
         }
         if accept_encoding.length > 0 {
-            ctx._client_accepts_gzip = accepts_gzip(accept_encoding.to_string())
-            ctx._gzip_checked = true
+            ctx._client_accepts_mask = parse_accept_encoding_mask(accept_encoding)
+            ctx._accept_checked = true
         }
 
         if ctx.is_expired() {
@@ -638,9 +677,9 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
             if this.max_send_message_size > 0 && payload_len > this.max_send_message_size {
                 return unary_error(err(.resource_exhausted, "Outgoing message size %{payload_len} exceeds limit %{this.max_send_message_size}"), ctx)
             }
-            if this.enable_gzip && ctx.compression == .gzip && ctx.client_accepts_gzip {
-                resp_comp = .gzip
-                frame = encode_frame(out.view(5, payload_len), .gzip, this.max_send_message_size) ! {
+            if ctx.compression != .identity && this.is_compression_enabled(ctx.compression) && ctx.client_accepts_compression(ctx.compression) {
+                resp_comp = ctx.compression
+                frame = encode_frame(out.view(5, payload_len), resp_comp, this.max_send_message_size) ! {
                     return unary_error(E, ctx)
                 }
             } else {
@@ -665,7 +704,9 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
             if ctx.is_expired() {
                 return unary_error(err(.deadline_exceeded, "RPC deadline exceeded"), ctx)
             }
-            if this.enable_gzip && ctx.compression == .gzip && ctx.client_accepts_gzip : resp_comp = .gzip
+            if ctx.compression != .identity && this.is_compression_enabled(ctx.compression) && ctx.client_accepts_compression(ctx.compression) {
+                resp_comp = ctx.compression
+            }
             frame = encode_frame(resp_bytes, resp_comp, this.max_send_message_size) ! {
                 return unary_error(E, ctx)
             }
@@ -676,13 +717,103 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
 
     /// Handles a unary gRPC request received through `valk.http.Server`, sharing its
     /// HTTP/2 listener alongside regular HTTP/WebSocket routes; see `call_unary`.
+    /// When `enable_grpc_web` is true, also handles `application/grpc-web*` requests.
     + fn handle_http(request: http.Request) http.Response {
         if request.method != "POST" : return http.Response.empty(405)
         let content_type = request.header("content-type") ! ""
-        if !is_valid_grpc_content_type(content_type) : return http.Response.empty(415)
+        if !is_valid_grpc_content_type(content_type) {
+            if this.enable_grpc_web && is_valid_grpc_web_content_type(content_type) {
+                return this.handle_grpc_web(request)
+            }
+            return http.Response.empty(415)
+        }
         let call = unary_http_call(request)
         let reply = this.call_unary(&call)
         return unary_http_response(&reply)
+    }
+
+    /// Handles a unary gRPC-Web (`application/grpc-web` or `application/grpc-web-text`)
+    /// request received through `valk.http.Server`, encoding trailers in a `0x80` body frame.
+    + fn handle_grpc_web(request: http.Request) http.Response {
+        if request.method != "POST" : return http.Response.empty(405)
+        let content_type = request.header("content-type") ! ""
+        if !is_valid_grpc_web_content_type(content_type) : return http.Response.empty(415)
+        let is_text = is_grpc_web_text_content_type(content_type)
+        let raw_body = request.body
+        if is_text && raw_body.bytes > 0 {
+            raw_body = crypto.base64_decode(raw_body.trim()) ! {
+                let err_reply = unary_error(err(.invalid_argument, "Invalid base64 in grpc-web-text request"), null)
+                return grpc_web_http_response(&err_reply, true)
+            }
+        }
+        let call = UnaryCall {
+            path: request.path
+            body: raw_body
+            encoding: request.header("grpc-encoding") ! ""
+            timeout: request.header("grpc-timeout") ! ""
+            http_request: request
+        }
+        let reply = this.call_unary(&call)
+        return grpc_web_http_response(&reply, is_text)
+    }
+
+    /// The direct-handler form of `handle_grpc_web` for `valk.http` direct handlers.
+    + fn handle_grpc_web_direct(request: &http.RequestView, response: http.ResponseWriter) {
+        if !request.method.equals("POST") {
+            response.send_status(405)
+            return
+        }
+        let ct = request.header("content-type") ! ""
+        if !is_valid_grpc_web_content_type(ct) {
+            response.send_status(415)
+            return
+        }
+        let is_text = is_grpc_web_text_content_type(ct)
+        this.serve_grpc_web_direct_inner(request, response, is_text)
+    }
+
+    fn serve_grpc_web_direct_inner(request: &http.RequestView, response: http.ResponseWriter, is_text: bool) {
+        let enc = request.header("grpc-encoding") ! ""
+        let tout = request.header("grpc-timeout") ! ""
+        let accept_enc = request.header("grpc-accept-encoding") ! ""
+        let authority = request.header("host") ! ""
+        let md: ?Metadata = null
+        let it = request.header_iter()
+        while true {
+            let h = it.next() ?? break
+            let k = h.name
+            if k.equals_ignore_ascii_case("host") || is_reserved_transport_header_view(k) : continue
+            let target = md ?? {
+                let created = Metadata.new()
+                md = created
+                <- created
+            }
+            target.append(k.to_ascii_lower_string(), h.value.to_string())
+        }
+        let owned_body = request.body_string()
+        if is_text && owned_body.bytes > 0 {
+            owned_body = crypto.base64_decode(owned_body.trim()) ! {
+                let err_reply = unary_error(err(.invalid_argument, "Invalid base64 in grpc-web-text request"), null)
+                let body, resp_ct = grpc_web_encode_reply(&err_reply, true)
+                response.send(body, 200, resp_ct, http_headers(err_reply.headers()), null)
+                return
+            }
+        }
+        let peer_addr = request.peer_address.port > 0 ? request.peer_address.ip() : ""
+        let reply = this.call_unary_core(
+            request.path.to_string(),
+            owned_body,
+            owned_body,
+            enc,
+            tout,
+            accept_enc,
+            authority,
+            peer_addr,
+            md,
+            null
+        )
+        let body, resp_ct = grpc_web_encode_reply(&reply, is_text)
+        response.send(body, 200, resp_ct, http_headers(reply.headers()), null)
     }
 
     /// The direct-handler form of `handle_http`, for a `valk.http` handler that gets a
@@ -695,6 +826,8 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
         }
         let has_ct = false
         let valid_ct = false
+        let is_grpc_web = false
+        let is_grpc_web_text = false
         let enc: local &[u8] = ""
         let tout: local &[u8] = ""
         let accept_enc: local &[u8] = ""
@@ -712,6 +845,10 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
                     if !has_ct {
                         has_ct = true
                         valid_ct = is_valid_grpc_content_type(v)
+                        if !valid_ct && this.enable_grpc_web && is_valid_grpc_web_content_type(v) {
+                            is_grpc_web = true
+                            is_grpc_web_text = is_grpc_web_text_content_type(v)
+                        }
                     }
                     continue
                 }
@@ -745,6 +882,10 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
             }
             target.append(k.to_ascii_lower_string(), v.to_string())
         }
+        if is_grpc_web {
+            this.serve_grpc_web_direct_inner(request, response, is_grpc_web_text)
+            return
+        }
         if !valid_ct {
             response.send_status(415)
             return
@@ -769,16 +910,16 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
 
         let into_handler = reg.unary_into_handler
         if isset(into_handler) && this.unary_interceptors.length == 0 {
-            let accepted = this.enable_gzip ? "identity,gzip" : "identity"
+            let accepted = this.accepted_encodings()
             let req_comp = Compression.identity
             if enc.length > 0 {
-                req_comp = compression_from_name(enc.to_string()) ! {
+                req_comp = compression_from_name(enc) ! {
                     let reply = unary_error(E, null, accepted)
                     response.send(reply.body, 200, "application/grpc", http_headers(reply.headers()), http_headers(reply.trailers()))
                     return
                 }
-                if req_comp == .gzip && !this.enable_gzip {
-                    let reply = unary_error(err(.unimplemented, "gzip compression disabled on server"), null, accepted)
+                if req_comp != .identity && !this.is_compression_enabled(req_comp) {
+                    let reply = unary_error(err(.unimplemented, "%{compression_name(req_comp)} compression disabled on server"), null, accepted)
                     response.send(reply.body, 200, "application/grpc", http_headers(reply.headers()), http_headers(reply.trailers()))
                     return
                 }
@@ -786,7 +927,7 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
 
             let deadline_ms: uint = 0
             if tout.length > 0 {
-                let ms = parse_timeout_ms(tout.to_string()) ! {
+                let ms = parse_timeout_ms(tout) ! {
                     let reply = unary_error(E, null)
                     response.send(reply.body, 200, "application/grpc", http_headers(reply.headers()), http_headers(reply.trailers()))
                     return
@@ -802,8 +943,8 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
                 _metadata: md
             }
             if accept_enc.length > 0 {
-                ctx._client_accepts_gzip = accepts_gzip(accept_enc.to_string())
-                ctx._gzip_checked = true
+                ctx._client_accepts_mask = parse_accept_encoding_mask(accept_enc)
+                ctx._accept_checked = true
             }
             if ctx.is_expired() {
                 let reply = unary_error(err(.deadline_exceeded, "RPC deadline exceeded"), ctx)
@@ -885,13 +1026,13 @@ fn remove_waker(list: Array[sync.Waker], target: sync.Waker) {
                 response.send(reply.body, 200, "application/grpc", http_headers(reply.headers()), http_headers(reply.trailers()))
                 return
             }
-            if this.enable_gzip && ctx.compression == .gzip && ctx.client_accepts_gzip {
-                let frame = encode_frame(out.view(5, payload_len), .gzip, this.max_send_message_size) ! {
+            if ctx.compression != .identity && this.is_compression_enabled(ctx.compression) && ctx.client_accepts_compression(ctx.compression) {
+                let frame = encode_frame(out.view(5, payload_len), ctx.compression, this.max_send_message_size) ! {
                     let reply = unary_error(E, ctx)
                     response.send(reply.body, 200, "application/grpc", http_headers(reply.headers()), http_headers(reply.trailers()))
                     return
                 }
-                let reply = UnaryReply { body: frame, compression: .gzip, context: ctx }
+                let reply = UnaryReply { body: frame, compression: ctx.compression, context: ctx }
                 response.send(reply.body, 200, "application/grpc", http_headers(reply.headers()), http_headers(reply.trailers()))
                 return
             }
@@ -1006,6 +1147,21 @@ fn unary_http_response(reply: local &UnaryReply) http.Response {
     return res
 }
 
+fn grpc_web_http_response(reply: local &UnaryReply, is_text: bool) http.Response {
+    let body, content_type = grpc_web_encode_reply(reply, is_text)
+    let res = http.Response.new(body, 200, content_type)
+    if reply.compression != .identity : res.set_header("grpc-encoding", compression_name(reply.compression))
+    if reply.accept_encoding.bytes > 0 : res.set_header("grpc-accept-encoding", reply.accept_encoding)
+    let ctx = reply.context
+    let headers = isset(ctx) ? ctx._response_headers : null
+    if isset(headers) {
+        each headers as val, key {
+            if is_user_metadata_key(key) && is_valid_metadata_value(val) : res.add_header(key, val)
+        }
+    }
+    return res
+}
+
 fn wrap_unary_into(handler: UnaryIntoHandler) UnaryHandler {
     return fn(ctx: CallContext, req: String) String !GrpcError {
         let out = ByteBuffer.new(32)
@@ -1058,7 +1214,7 @@ class ServerH2Conn {
     keepalive_ping_pending: bool (false)
     keepalive_seq: u64 (0)
     write_busy: bool (false)
-    write_waiters: Array[sync.Waker] (.{})
+    write_waiters: Deque[sync.Waker] (.{})
     window_waiters: Array[sync.Waker] (.{})
 
     fn lock_write() {
@@ -1067,7 +1223,7 @@ class ServerH2Conn {
                 time.sleep_ms(1)
                 continue
             }
-            this.write_waiters.append(w)
+            this.write_waiters.push_back(w)
             w.wait()
         }
         this.write_busy = true
@@ -1076,7 +1232,7 @@ class ServerH2Conn {
     fn unlock_write() {
         this.write_busy = false
         if this.write_waiters.length > 0 {
-            let w = this.write_waiters.pop_first() ! return
+            let w = this.write_waiters.pop_front() ! return
             w.wake()
         }
     }
@@ -1116,7 +1272,7 @@ class ServerH2Conn {
 
     fn wake_window_waiters() {
         while this.window_waiters.length > 0 {
-            let w = this.window_waiters.pop_first() ! break
+            let w = this.window_waiters.pop_last() ! break
             w.wake()
         }
     }
@@ -1149,6 +1305,7 @@ class ServerH2Conn {
         this.streams.clear()
         each list as st {
             st.cancelled = true
+            st.ctx.mark_cancelled()
             st.wake_all()
         }
         this.wake_window_waiters()
@@ -1194,11 +1351,9 @@ class ServerH2Conn {
                 this.keepalive_seq++
                 this.keepalive_ping_pending = true
                 this.keepalive_ping_sent_ms = now
-                let payload = ByteBuffer.new(8)
-                payload.write_u64_be(this.keepalive_seq)
                 this.lock_write()
                 this.write_buf.clear()
-                h2_encode_ping(this.write_buf, payload.view(), false)
+                h2_encode_ping_u64(this.write_buf, this.keepalive_seq, false)
                 this.write_raw_locked(this.write_buf.view()) ! {
                     this.unlock_write()
                     this.close()
@@ -1394,8 +1549,8 @@ class ServerH2Conn {
                 let st = this.streams.get(stream) ! null
                 if isset(st) {
                     st.cancelled = true
-                    st.wake_window_waiters()
-                    st.waker.wake()
+                    st.ctx.mark_cancelled()
+                    st.wake_all()
                     this.streams.remove(stream)
                     this.release_stream_flow(st)
                 }
@@ -1413,8 +1568,8 @@ class ServerH2Conn {
                 if isset(st) {
                     if st.send_window > 0x7fffffff - inc {
                         st.cancelled = true
-                        st.wake_window_waiters()
-                        st.waker.wake()
+                        st.ctx.mark_cancelled()
+                        st.wake_all()
                         this.streams.remove(stream)
                         this.release_stream_flow(st)
                         this.send_rst_stream(stream, H2_ERR_FLOW_CONTROL)
@@ -1446,6 +1601,7 @@ class ServerH2Conn {
             let st = this.streams.get(stream) ! null
             if isset(st) {
                 st.cancelled = true
+                st.ctx.mark_cancelled()
                 st.wake_all()
                 this.streams.remove(stream)
                 this.release_stream_flow(st)
@@ -1511,8 +1667,8 @@ class ServerH2Conn {
             st.recv_window -= flow_len.to(int)
             if st.recv_window < 0 {
                 st.cancelled = true
-                st.wake_window_waiters()
-                st.waker.wake()
+                st.ctx.mark_cancelled()
+                st.wake_all()
                 this.streams.remove(stream)
                 this.conn_unacked_recv += flow_len + st.buffered_flow
                 st.buffered_flow = 0
@@ -1663,8 +1819,8 @@ class ServerH2Conn {
                 this.send_trailers_only_error(stream_id, E, true)
                 return
             }
-            if req_comp == .gzip && !this.server.enable_gzip {
-                this.send_trailers_only_error(stream_id, err(.unimplemented, "gzip compression disabled on server"), true)
+            if req_comp != .identity && !this.server.is_compression_enabled(req_comp) {
+                this.send_trailers_only_error(stream_id, err(.unimplemented, "%{compression_name(req_comp)} compression disabled on server"), true)
                 return
             }
         }
@@ -1684,8 +1840,8 @@ class ServerH2Conn {
             _authority: authority
             _metadata: md
             _peer_address: this.peer_address
-            _client_accepts_gzip: accepts_gzip(grpc_accept_encoding)
-            _gzip_checked: true
+            _client_accepts_mask: parse_accept_encoding_mask(grpc_accept_encoding)
+            _accept_checked: true
         }
 
         let st = ServerStream {
@@ -1708,6 +1864,7 @@ class ServerH2Conn {
     fn dispatch_stream(st: ServerStream) {
         defer {
             st.finished = true
+            st.ctx.mark_cancelled()
             this.streams.remove(st.stream_id)
             this.release_stream_flow(st)
             if this.server.active_streams > 0 : this.server.active_streams--
@@ -1738,7 +1895,8 @@ class ServerH2Conn {
         if reg.kind == .unary {
             let into_handler = reg.unary_into_handler
             if isset(into_handler) && this.server.unary_interceptors.length == 0 {
-                let req_buf = ByteBuffer.new(64)
+                let req_buf = take_grpc_resp_buf()
+                defer give_grpc_resp_buf(req_buf)
                 let got = st.recv_into(req_buf) ! {
                     this.finish_stream(st, E)
                     return
@@ -1758,7 +1916,8 @@ class ServerH2Conn {
                         return
                     }
                 }
-                let out = ByteBuffer.new(64)
+                let out = take_grpc_resp_buf()
+                defer give_grpc_resp_buf(out)
                 out.write_byte(0)
                 out.write_u32_be(0)
                 into_handler(st.ctx, req_buf.view(), out) ! {
@@ -1779,13 +1938,14 @@ class ServerH2Conn {
                     return
                 }
                 let comp = st.effective_compression()
-                if comp == .gzip {
-                    let gz_buf = ByteBuffer.new(64)
-                    encode_frame_into(out.view(5, payload_len), gz_buf, .gzip, st.max_send_size) ! {
+                if comp != .identity {
+                    let comp_buf = take_grpc_resp_buf()
+                    defer give_grpc_resp_buf(comp_buf)
+                    encode_frame_into(out.view(5, payload_len), comp_buf, comp, st.max_send_size) ! {
                         this.finish_stream(st, E)
                         return
                     }
-                    this.send_unary_response(st, gz_buf.view()) ! {
+                    this.send_unary_response(st, comp_buf.view()) ! {
                         this.finish_stream(st, E)
                         return
                     }
@@ -1839,7 +1999,8 @@ class ServerH2Conn {
                 return
             }
             let comp = st.effective_compression()
-            let frame_buf = ByteBuffer.new(comp == .identity ? (5 + resp_bytes.bytes) : 64)
+            let frame_buf = take_grpc_resp_buf()
+            defer give_grpc_resp_buf(frame_buf)
             encode_frame_into(resp_bytes, frame_buf, comp, st.max_send_size) ! {
                 this.finish_stream(st, E)
                 return
@@ -1921,11 +2082,7 @@ class ServerH2Conn {
         let fields = Array[HeaderField] {
             .{ name: ":status", value: "200" },
             .{ name: "content-type", value: "application/grpc" },
-        }
-        if this.server.enable_gzip {
-            fields.append(.{ name: "grpc-accept-encoding", value: "identity,gzip" })
-        } else {
-            fields.append(.{ name: "grpc-accept-encoding", value: "identity" })
+            .{ name: "grpc-accept-encoding", value: this.server.accepted_encodings() },
         }
         let comp = st.effective_compression()
         if comp != .identity {
@@ -2084,9 +2241,7 @@ class ServerH2Conn {
             st.headers_sent = true
             fields.append(.{ name: ":status", value: "200" })
             fields.append(.{ name: "content-type", value: "application/grpc" })
-            if this.server.enable_gzip {
-                fields.append(.{ name: "grpc-accept-encoding", value: "identity,gzip" })
-            }
+            fields.append(.{ name: "grpc-accept-encoding", value: this.server.accepted_encodings() })
             let resp_hdrs = st.ctx._response_headers
             if isset(resp_hdrs) {
                 each resp_hdrs as val, key {
@@ -2123,7 +2278,7 @@ class ServerH2Conn {
             .{ name: "content-type", value: "application/grpc" },
         }
         if include_accept_encoding {
-            fields.append(.{ name: "grpc-accept-encoding", value: this.server.enable_gzip ? "identity,gzip" : "identity" })
+            fields.append(.{ name: "grpc-accept-encoding", value: this.server.accepted_encodings() })
         }
         fields.append(.{ name: "grpc-status", value: error.code.to(i32).to_string(), never_index: true })
         if error.message.bytes > 0 {

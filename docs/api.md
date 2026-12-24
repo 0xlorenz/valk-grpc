@@ -29,7 +29,7 @@ type UnaryIntoHandler (fn(CallContext, &[u8], ByteBuffer)(!GrpcError))
 
 ```js
 // gRPC message compression algorithm.
-+ enum Compression : u8 { identity (0), gzip (1) }
++ enum Compression : u8 { identity (0), gzip (1), deflate (2), zstd (3) }
 // Serving status values defined by the standard `grpc.health.v1.HealthCheckResponse.ServingStatus` enum.
 + enum HealthStatus : i32 { unknown (0), serving (1), not_serving (2), service_unknown (3) }
 // Standard gRPC status codes (0 through 16).
@@ -39,11 +39,13 @@ type UnaryIntoHandler (fn(CallContext, &[u8], ByteBuffer)(!GrpcError))
 ## Functions for 'main'
 
 ```js
+// Returns true if a `grpc-accept-encoding` header list includes `comp`.
++ fn accepts_compression(accept_encoding: local &[u8], comp: Compression) bool
 // Returns true if a `grpc-accept-encoding` header list includes `gzip`.
-+ fn accepts_gzip(accept_encoding: String) bool
++ fn accepts_gzip(accept_encoding: local &[u8]) bool
 // Parses a `grpc-encoding` header value into `Compression`. Throws `StatusCode.unimplemented` for unsupported encodings per gRPC spec.
-+ fn compression_from_name(name: String) Compression !GrpcError
-// Returns the wire `grpc-encoding` header name (`"identity"` or `"gzip"`).
++ fn compression_from_name(name: local &[u8]) Compression !GrpcError
+// Returns the wire `grpc-encoding` header name (`"identity"`, `"gzip"`, `"deflate"`, or `"zstd"`).
 + fn compression_name(c: Compression) String
 // Decodes one complete length-prefixed gRPC message from `data`.
 + fn decode_frame(data: local &[u8], compression: Compression (.identity), max_size: uint (DEFAULT_MAX_MESSAGE_SIZE)) ?(String, uint) !GrpcError
@@ -51,34 +53,58 @@ type UnaryIntoHandler (fn(CallContext, &[u8], ByteBuffer)(!GrpcError))
 + fn decode_frame_into(data: local &[u8], out: ByteBuffer, compression: Compression (.identity), max_size: uint (DEFAULT_MAX_MESSAGE_SIZE)) ?uint !GrpcError
 // Zero-copy view of one complete length-prefixed gRPC message frame in `data`.
 + fn decode_frame_view(data: &[u8], max_size: uint (DEFAULT_MAX_MESSAGE_SIZE)) ?(&[u8], bool, uint) !GrpcError
+// Decodes a gRPC-Web trailer frame (`flag = 0x80`) from `data`.
++ fn decode_grpc_web_trailers(data: local &[u8]) ?(Metadata, uint) !GrpcError
 // Decodes a `grpc.health.v1.HealthCheckRequest` protobuf message, returning its `service` name.
 + fn decode_health_check_request(data: local &[u8]) String !GrpcError
 // Decodes a `grpc.health.v1.HealthCheckResponse` protobuf message, returning its `HealthStatus`.
 + fn decode_health_check_response(data: local &[u8]) HealthStatus !GrpcError
 // Decodes wire bytes into a `valk-protobuf` message (`T` with `static fn decode_proto`).
 + fn decode_proto[T](data: local &[u8]) T !GrpcError
+// Decodes a `ServerReflectionResponse` containing `file_descriptor_response`.
++ fn decode_reflection_file_descriptors_response(data: local &[u8]) Array[String] !GrpcError
+// Decodes a `ServerReflectionResponse` containing `list_services_response`.
++ fn decode_reflection_list_services_response(data: local &[u8]) Array[String] !GrpcError
 // Encodes `payload` into a 5-byte length-prefixed gRPC message frame.
 + fn encode_frame(payload: local &[u8], compression: Compression (.identity), max_size: uint (DEFAULT_MAX_MESSAGE_SIZE)) String !GrpcError
+// Encodes an uncompressed `payload` into a 5-byte length-prefixed gRPC frame directly into caller-owned buffer `out` with zero heap allocations, returning the number of bytes written.
++ fn encode_frame_in(payload: local &[u8], out: local mut &[u8], max_size: uint (DEFAULT_MAX_MESSAGE_SIZE)) uint !GrpcError
 // Encodes `payload` into a 5-byte length-prefixed gRPC message frame written directly into `out`, returning the number of bytes written.
 + fn encode_frame_into(payload: local &[u8], out: ByteBuffer, compression: Compression (.identity), max_size: uint (DEFAULT_MAX_MESSAGE_SIZE)) uint !GrpcError
+// Encodes `trailers` as a gRPC-Web trailer frame (`flag = 0x80`).
++ fn encode_grpc_web_trailers(trailers: Metadata) String
+// Encodes `trailers` as a gRPC-Web trailer frame (`flag = 0x80`) written directly into `out`, returning the number of bytes written.
++ fn encode_grpc_web_trailers_into(trailers: Metadata, out: ByteBuffer) uint
 // Encodes a `grpc.health.v1.HealthCheckRequest` protobuf message for `service`.
 + fn encode_health_check_request(service: String ("")) String
 // Encodes a `grpc.health.v1.HealthCheckResponse` protobuf message for `status`.
 + fn encode_health_check_response(status: HealthStatus) String
 // Encodes any `valk-protobuf` message (`T` with `to_proto_bytes() String`) to wire bytes.
 + fn encode_proto[T](msg: T) String
+// Encodes a `ServerReflectionRequest` querying `file_by_filename`.
++ fn encode_reflection_file_by_filename_request(filename: String, host: String ("")) String
+// Encodes a `ServerReflectionRequest` querying `file_containing_symbol`.
++ fn encode_reflection_file_by_symbol_request(symbol: String, host: String ("")) String
+// Encodes a `ServerReflectionRequest` querying `list_services`.
++ fn encode_reflection_list_services_request(host: String ("")) String
 // Shorthand constructor for a `GrpcError` from a `StatusCode` and optional message/details.
 + fn err(code: StatusCode, message: String (""), details: String ("")) GrpcError
 // Formats a timeout in milliseconds as a gRPC `grpc-timeout` header value (e.g. `"500m"`, `"30S"`).
 + fn format_timeout_ms(timeout_ms: uint) String
+// Formats a timeout in milliseconds as a gRPC `grpc-timeout` header value directly into `out` (up to 9 bytes, e.g. `"500m"`, `"30S"`), returning the number of bytes written.
++ fn format_timeout_ms_in(timeout_ms: uint, out: local mut &[u8]) uint
+// Returns true if `content_type` is a base64 text-mode gRPC-Web content-type (`application/grpc-web-text*`).
++ fn is_grpc_web_text_content_type(content_type: local &[u8]) bool
 // Returns true if `content_type` is a valid gRPC content-type (`application/grpc`, `application/grpc+...`, or `application/grpc;...`).
 + fn is_valid_grpc_content_type(content_type: local &[u8]) bool
+// Returns true if `content_type` is a valid gRPC-Web content-type (`application/grpc-web`, `application/grpc-web+...`, `application/grpc-web;...`, `application/grpc-web-text`, etc.).
++ fn is_valid_grpc_web_content_type(content_type: local &[u8]) bool
 // Returns true if `key` is a valid lowercase gRPC metadata header name.
-+ fn is_valid_metadata_key(key: String) bool
++ fn is_valid_metadata_key(key: local &[u8]) bool
 // Returns true if `value` is a safe HTTP/2 metadata header value (no NUL, CR, LF, or non-printable control characters).
 + fn is_valid_metadata_value(value: local &[u8]) bool
 // Parses a gRPC `grpc-timeout` header value into milliseconds. Supports units `H` (hours), `M` (minutes), `S` (seconds), `m` (milliseconds), `u` (microseconds), and `n` (nanoseconds).
-+ fn parse_timeout_ms(value: String) uint !GrpcError
++ fn parse_timeout_ms(value: local &[u8]) uint !GrpcError
 // Percent-decodes a `grpc-message` header value per the gRPC HTTP/2 specification.
 + fn percent_decode(encoded: String) String
 // Percent-decodes `encoded` into `out` per the gRPC HTTP/2 `grpc-message` specification and returns the number of bytes written.
@@ -98,7 +124,7 @@ type UnaryIntoHandler (fn(CallContext, &[u8], ByteBuffer)(!GrpcError))
 ```js
 // Server-side context for an active gRPC call.
 + class CallContext {
-    // Compression used for outgoing response messages (falls back to `identity` if client does not accept gzip).
+    // Compression used for outgoing response messages (falls back to `identity` if client does not accept it).
     + compression: Compression
     // Monotonic deadline timestamp in milliseconds (0 means no deadline).
     + deadline_ms: uint
@@ -111,14 +137,22 @@ type UnaryIntoHandler (fn(CallContext, &[u8], ByteBuffer)(!GrpcError))
     + fn append_trailer(key: String, value: String) void
     // Request `:authority` header value.
     + get authority: String
+    // Cooperative cancellation token cancelled automatically when the client cancels the stream, the connection closes, or the RPC finishes.
+    + get cancel_token: CancelToken
+    // Returns true if the client advertised support for `c` in `grpc-accept-encoding`.
+    + fn client_accepts_compression(c: Compression) bool
     // Whether the client advertised `gzip` in `grpc-accept-encoding`.
     + get client_accepts_gzip: bool
+    // Returns true if the client cancelled the RPC or the call has ended.
+    + fn is_cancelled() bool
     // Returns true if this call has a deadline that has already passed.
     + fn is_expired() bool
     // Incoming request metadata (headers).
     + get metadata: Metadata
     // Remote peer address string.
     + get peer_address: String
+    // Builds `CallOptions` for a downstream RPC propagating this call's remaining deadline and a linked child `sync.CancelToken`.
+    + fn propagate_options(base: ?CallOptions (null)) CallOptions
     // Returns milliseconds remaining until the deadline, or `0` if none or already expired.
     + fn remaining_ms() uint
     // Initial response metadata sent before the first response message.
@@ -139,7 +173,9 @@ type UnaryIntoHandler (fn(CallContext, &[u8], ByteBuffer)(!GrpcError))
 ```js
 // Per-RPC client call configuration.
 + class CallOptions {
-    // Request message compression algorithm (`identity` or `gzip`).
+    // Optional cooperative cancellation token; cancelling sends HTTP/2 `RST_STREAM(CANCEL)`.
+    + cancel: ?CancelToken
+    // Request message compression algorithm (`identity`, `gzip`, `deflate`, or `zstd`).
     + compression: Compression
     // Overrides the client's maximum incoming message size (0 uses client default).
     + max_recv_size: uint
@@ -147,6 +183,8 @@ type UnaryIntoHandler (fn(CallContext, &[u8], ByteBuffer)(!GrpcError))
     + max_send_size: uint
     // Custom request metadata sent as HTTP/2 headers.
     + metadata: ?Metadata
+    // Optional unary retry policy override (overrides `ClientOptions.retry_policy`).
+    + retry_policy: ?RetryPolicy
     // Per-call deadline in milliseconds (0 uses client default or no deadline).
     + timeout_ms: uint
 
@@ -198,6 +236,10 @@ type UnaryIntoHandler (fn(CallContext, &[u8], ByteBuffer)(!GrpcError))
     + max_recv_message_size: uint
     // Maximum outgoing message size in bytes.
     + max_send_message_size: uint
+    // Number of HTTP/2 connections to maintain per target (0 or 1 uses a single connection).
+    + pool_size: uint
+    // Default unary retry policy (null disables automatic retries).
+    + retry_policy: ?RetryPolicy
     // Use TLS with HTTP/2 ALPN (`h2`). Automatically enabled for `https://` targets and disabled for explicit `http://` targets.
     + tls: bool
     // `user-agent` header value sent on RPCs.
@@ -220,6 +262,8 @@ type UnaryIntoHandler (fn(CallContext, &[u8], ByteBuffer)(!GrpcError))
     + fn finish() (String, Metadata) !GrpcError
     // Waits for initial response metadata headers from the server and returns them.
     + fn headers() Metadata !GrpcError
+    // Returns true if the stream has been cancelled locally or via its `CancelToken`.
+    + fn is_cancelled() bool
     // Receives the next response message from the server, or `null` on clean OK EOF. Throws `GrpcError` when the server returns a non-OK gRPC status, deadline expires, or transport/framing fails.
     + fn recv() ?String !GrpcError
     // Receives the next response message directly into `out`, returning `true` when a message was written or `false` on clean OK EOF.
@@ -276,25 +320,35 @@ type UnaryIntoHandler (fn(CallContext, &[u8], ByteBuffer)(!GrpcError))
     + fn call_unary_response[Req, Res](method: String, req: Req, options: ?CallOptions (null)) TypedUnaryResponse[Res] !GrpcError
     // Opens a client-streaming RPC. Send messages with `send()`, then call `finish()`.
     + fn client_stream(method: String, options: ?CallOptions (null)) ClientStream !GrpcError
-    // Closes the underlying HTTP/2 connection immediately and fails any in-flight streams.
+    // Closes all underlying HTTP/2 connections immediately and fails any in-flight streams.
     + fn close() void
-    // Connects to a gRPC server at `target` (e.g. `"127.0.0.1:50051"`, `"[::1]:50051"`, `"http://host:port"`, `"https://host:port"`, or `"dns:///host:port"`).
+    // Connects to a gRPC server at `target` (e.g. `"127.0.0.1:50051"`, `"[::1]:50051"`, `"http://host:port"`, `"https://host:port"`, or `"dns:///host:port"`). Set `ClientOptions.pool_size > 1` to open multiple pooled HTTP/2 connections.
     + static fn connect(target: String, options: ?ClientOptions (null)) GrpcClient !GrpcError
+    // Connects a pooled, least-loaded gRPC client across multiple backend `targets`.
+    + static fn connect_pool(targets: Array[String], options: ?ClientOptions (null)) GrpcClient !GrpcError
+    // Queries gRPC Server Reflection for raw `FileDescriptorProto` bytes for `filename`.
+    + fn file_descriptor_by_filename(filename: String, options: ?CallOptions (null)) Array[String] !GrpcError
+    // Queries gRPC Server Reflection for raw `FileDescriptorProto` bytes containing `symbol`.
+    + fn file_descriptor_by_symbol(symbol: String, options: ?CallOptions (null)) Array[String] !GrpcError
     // Queries the standard `grpc.health.v1.Health/Check` unary endpoint for `service`.
     + fn health_check(service: String (""), options: ?CallOptions (null)) HealthStatus !GrpcError
     // Opens a server-streaming `grpc.health.v1.Health/Watch` RPC for `service`. Decode each received message with `decode_health_check_response`.
     + fn health_watch(service: String (""), options: ?CallOptions (null)) ClientStream !GrpcError
-    // True if the client or its underlying HTTP/2 connection is closed.
+    // True if the client or all of its underlying HTTP/2 connections are closed.
     + get is_closed: bool
-    // True if the underlying HTTP/2 connection is open and accepting new RPC streams.
+    // True if at least one underlying HTTP/2 connection is open and accepting new RPC streams.
     + get is_ready: bool
+    // Queries gRPC Server Reflection (`v1`, falling back to `v1alpha`) for all advertised services.
+    + fn list_services(options: ?CallOptions (null)) Array[String] !GrpcError
     // Sends an HTTP/2 `PING` frame and waits up to `timeout_ms` for its `ACK`, returning the round-trip time in milliseconds.
     + fn ping(timeout_ms: uint (5_000)) uint !GrpcError
-    // Opens a fresh HTTP/2 connection to the configured target and switches subsequent RPCs to it. In-flight streams on a draining prior connection continue until done.
+    // Number of HTTP/2 connections managed by this client (`1` for a single connection).
+    + get pool_size: uint
+    // Opens fresh HTTP/2 connection(s) to the configured target(s) and switches subsequent RPCs to them. In-flight streams on draining prior connections continue until done.
     + fn reconnect() void !GrpcError
     // Opens a server-streaming RPC, immediately sends `request`, and half-closes the send side.
     + fn server_stream(method: String, request: local &[u8], options: ?CallOptions (null)) ClientStream !GrpcError
-    // Gracefully shuts down the client: sends HTTP/2 `GOAWAY(NO_ERROR)`, waits up to `timeout_ms` for active streams to complete, and closes the connection.
+    // Gracefully shuts down the client: sends HTTP/2 `GOAWAY(NO_ERROR)`, waits up to `timeout_ms` for active streams to complete, and closes all connections.
     + fn shutdown(timeout_ms: uint (5_000)) void
     // Executes a unary RPC with raw request bytes and returns `UnaryResponse`.
     + fn unary(method: String, request: local &[u8], options: ?CallOptions (null)) UnaryResponse !GrpcError
@@ -331,7 +385,11 @@ type UnaryIntoHandler (fn(CallContext, &[u8], ByteBuffer)(!GrpcError))
     + static fn from_status(code: StatusCode, message: String (""), details: String ("")) GrpcError
     // Returns the human-readable error message.
     + get message: String
+    // Decodes `google.rpc.Status` detail entries from `this.details` (`grpc-status-details-bin`). Returns an empty array when `this.details` is empty.
+    + fn rich_details() Array[StatusDetail] !GrpcError
     + fn to_string() String
+    // Returns a copy of this error with `details` encoded as a standard `google.rpc.Status` binary payload (`grpc-status-details-bin`).
+    + fn with_rich_details(details: Array[StatusDetail]) GrpcError
 }
 ```
 
@@ -340,8 +398,14 @@ type UnaryIntoHandler (fn(CallContext, &[u8], ByteBuffer)(!GrpcError))
 + class GrpcServer {
     // Actual bound port once `bind()` or `start()` has been called.
     ~ bound_port: u16
+    // Advertise deflate (zlib) compression support in `grpc-accept-encoding`.
+    + enable_deflate: bool
+    // Accept `application/grpc-web` and `application/grpc-web-text` requests in `handle_http` / `handle_http_direct`.
+    + enable_grpc_web: bool
     // Advertise gzip compression support in `grpc-accept-encoding`.
     + enable_gzip: bool
+    // Advertise zstd compression support in `grpc-accept-encoding`.
+    + enable_zstd: bool
     // Listen host/address.
     + host: String
     // Idle connection timeout in milliseconds (0 disables idle timeout).
@@ -377,7 +441,11 @@ type UnaryIntoHandler (fn(CallContext, &[u8], ByteBuffer)(!GrpcError))
     + fn bind() u16 !GrpcError
     // Runs one unary call and returns what to answer: the gRPC part of serving a unary RPC, without any HTTP library.
     + fn call_unary(call: local &UnaryCall) UnaryReply
-    // Handles a unary gRPC request received through `valk.http.Server`, sharing its HTTP/2 listener alongside regular HTTP/WebSocket routes; see `call_unary`.
+    // Handles a unary gRPC-Web (`application/grpc-web` or `application/grpc-web-text`) request received through `valk.http.Server`, encoding trailers in a `0x80` body frame.
+    + fn handle_grpc_web(request: Request) Response
+    // The direct-handler form of `handle_grpc_web` for `valk.http` direct handlers.
+    + fn handle_grpc_web_direct(request: &RequestView, response: ResponseWriter) void
+    // Handles a unary gRPC request received through `valk.http.Server`, sharing its HTTP/2 listener alongside regular HTTP/WebSocket routes; see `call_unary`. When `enable_grpc_web` is true, also handles `application/grpc-web*` requests.
     + fn handle_http(request: Request) Response
     // The direct-handler form of `handle_http`, for a `valk.http` handler that gets a `&http.RequestView` and an `http.ResponseWriter`: the reply goes straight to the writer, without a `Response`.
     + fn handle_http_direct(request: &RequestView, response: ResponseWriter) void
@@ -391,6 +459,8 @@ type UnaryIntoHandler (fn(CallContext, &[u8], ByteBuffer)(!GrpcError))
     + fn register_client_stream(method: String, handler: fn(ServerStream)(String !GrpcError)) void
     // Registers the standard `grpc.health.v1.Health` service (`Check` and `Watch`) on this server. Creates a new `HealthService` if `health` is `null` and returns the registered instance.
     + fn register_health_service(health: ?HealthService (null)) HealthService
+    // Registers the standard gRPC Server Reflection service (`grpc.reflection.v1.ServerReflection` and `grpc.reflection.v1alpha.ServerReflection`) on this server.
+    + fn register_reflection_service(reflection: ?ReflectionService (null)) ReflectionService
     // Registers a server-streaming RPC handler for `method`.
     + fn register_server_stream(method: String, handler: fn(CallContext, String, ServerStream)(!GrpcError)) void
     // Registers a unary RPC handler for `method` (e.g. `"/pkg.Service/Method"`).
@@ -442,25 +512,87 @@ type UnaryIntoHandler (fn(CallContext, &[u8], ByteBuffer)(!GrpcError))
     // Returns an independent copy of this metadata.
     + fn copy() Metadata
     // Returns the first value for `key`, or `null` when absent.
-    + fn get(key: String) ?String
+    + fn get(key: local &[u8]) ?String
     // Returns all values associated with `key` in insertion order.
-    + fn get_all(key: String) Array[String]
+    + fn get_all(key: local &[u8]) Array[String]
     // Returns all decoded binary values for a `-bin` key.
     + fn get_all_bin(key: String) Array[String] !GrpcError
     // Returns the decoded binary value for a `-bin` key, or `null` when absent.
     + fn get_bin(key: String) ?String !GrpcError
     // Returns true if at least one entry exists for `key`.
-    + fn has(key: String) bool
+    + fn has(key: local &[u8]) bool
     // Total number of key/value entries (including repeated keys).
     + get length: uint
     // Creates an empty `Metadata` collection.
     + static fn new() Metadata
     // Removes all entries matching `key`.
-    + fn remove(key: String) void
+    + fn remove(key: local &[u8]) void
     // Replaces all entries for `key` with a single `value`.
     + fn set(key: String, value: String) void
     // Sets a binary (`-bin`) metadata entry, base64-encoding `data` for wire transport. Automatically appends `-bin` to `key` if not already present.
     + fn set_bin(key: String, data: local &[u8]) void
+}
+```
+
+```js
+// Built-in implementation of the standard gRPC Server Reflection protocol (`grpc.reflection.v1.ServerReflection` and `grpc.reflection.v1alpha.ServerReflection`).
++ class ReflectionService {
+    // Registers a serialized `google.protobuf.FileDescriptorProto` for reflection lookups. When `filename` or `symbols` are omitted, they are extracted automatically from the descriptor.
+    + fn add_file_descriptor(descriptor_proto: String, filename: ?String (null), symbols: ?Array[String] (null)) void
+    // Adds an explicit service name to `list_services` responses.
+    + fn add_service(service_name: String) void
+    // Returns the deduplicated list of service names advertised by this reflection service.
+    + fn list_services() Array[String]
+    // Creates a new `ReflectionService`.
+    + static fn new() ReflectionService
+    // Registers both `grpc.reflection.v1.ServerReflection/ServerReflectionInfo` and `grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo` on `server`.
+    + fn register(server: GrpcServer) void
+}
+```
+
+```js
+// Retry configuration for unary client RPCs with exponential backoff and jitter.
++ class RetryPolicy {
+    // Exponential multiplier applied to backoff after each retry attempt.
+    + backoff_multiplier: float
+    // Delay before the first retry in milliseconds.
+    + initial_backoff_ms: uint
+    // Symmetric random jitter factor in `0.0..=1.0` applied to backoff delays.
+    + jitter: float
+    // Maximum total attempts including the initial attempt (`<= 1` disables retries).
+    + max_attempts: uint
+    // Upper bound for backoff delay in milliseconds.
+    + max_backoff_ms: uint
+    // Status codes eligible for retry. When `null`, defaults to `UNAVAILABLE` and `RESOURCE_EXHAUSTED`.
+    + retryable_codes: ?Array[StatusCode]
+
+    // Computes the backoff delay in milliseconds for retry index `attempt` (0 = first retry).
+    + fn backoff_ms(attempt: uint) uint
+    // Returns true if `code` is retryable under this policy.
+    + fn is_retryable(code: StatusCode) bool
+}
+```
+
+```js
+// Standard `google.rpc.Status` payload encoded in `grpc-status-details-bin`.
++ class RichStatus {
+    // gRPC status code.
+    + code: StatusCode
+    // Attached structured error details (`google.protobuf.Any`).
+    + details: Array[StatusDetail]
+    // Human-readable error message.
+    + message: String
+
+    // Appends a structured detail entry.
+    + fn add_detail(type_url: String, value: String) void
+    // Decodes protobuf wire bytes of a `google.rpc.Status` message.
+    + static fn decode(data: local &[u8]) RichStatus !GrpcError
+    // Encodes this `google.rpc.Status` message to protobuf wire bytes.
+    + fn encode() String
+    // Encodes this `google.rpc.Status` message into `out`, returning bytes written.
+    + fn encode_into(out: ByteBuffer) uint
+    // Converts this `RichStatus` into a `GrpcError` with `details` populated.
+    + fn to_error() GrpcError
 }
 ```
 
@@ -484,6 +616,16 @@ type UnaryIntoHandler (fn(CallContext, &[u8], ByteBuffer)(!GrpcError))
     + fn set_trailer(key: String, value: String) void
     // Returns the outgoing response trailers collection.
     + fn trailers() Metadata
+}
+```
+
+```js
+// A typed error detail entry (`google.protobuf.Any`) carried inside `google.rpc.Status`.
++ struct StatusDetail {
+    // Type URL identifying the protobuf message in `value` (e.g. `"type.googleapis.com/google.rpc.ErrorInfo"`).
+    + type_url: String
+    // Serialized protobuf wire bytes for the detail payload.
+    + value: String
 }
 ```
 

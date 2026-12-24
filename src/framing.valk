@@ -1,4 +1,5 @@
 use valk.compress
+use valk.mem
 
 /// Default maximum gRPC message size (4 MiB).
 + value DEFAULT_MAX_MESSAGE_SIZE (4 * 1024 * 1024)
@@ -7,32 +8,114 @@ use valk.compress
 + enum Compression: u8 {
     identity (0)
     gzip (1)
+    deflate (2)
+    zstd (3)
 }
 
-/// Returns the wire `grpc-encoding` header name (`"identity"` or `"gzip"`).
+value COMP_MASK_IDENTITY (0x01)
+value COMP_MASK_GZIP (0x02)
+value COMP_MASK_DEFLATE (0x04)
+value COMP_MASK_ZSTD (0x08)
+
+/// Returns the wire `grpc-encoding` header name (`"identity"`, `"gzip"`, `"deflate"`, or `"zstd"`).
 + fn compression_name(c: Compression) String {
     return match c : String {
         .identity => "identity"
         .gzip => "gzip"
+        .deflate => "deflate"
+        .zstd => "zstd"
+    }
+}
+
+fn compression_format(c: Compression) compress.Format {
+    return match c : compress.Format {
+        .gzip => compress.Format.gzip
+        .deflate => compress.Format.zlib
+        .zstd => compress.Format.zstd
+        default => compress.Format.gzip
+    }
+}
+
+fn compression_mask_bit(c: Compression) u8 {
+    return match c : u8 {
+        .identity => COMP_MASK_IDENTITY
+        .gzip => COMP_MASK_GZIP
+        .deflate => COMP_MASK_DEFLATE
+        .zstd => COMP_MASK_ZSTD
     }
 }
 
 /// Parses a `grpc-encoding` header value into `Compression`.
 /// Throws `StatusCode.unimplemented` for unsupported encodings per gRPC spec.
-+ fn compression_from_name(name: String) Compression !GrpcError {
-    let lower = name.trim().lower()
-    if lower.bytes == 0 || lower == "identity" : return .identity
-    if lower == "gzip" : return .gzip
-    throw err(.unimplemented, "Unsupported grpc-encoding: %{name}")
++ fn compression_from_name(name: local &[u8]) Compression !GrpcError {
+    let start: uint = 0
+    let end = name.length
+    while start < end && (name[start] == ' ' || name[start] == '\t') : start++
+    while end > start && (name[end - 1] == ' ' || name[end - 1] == '\t') : end--
+    let tok = name.view(start, end - start)
+    if tok.length == 0 || tok.equals_ignore_ascii_case("identity") : return .identity
+    if tok.equals_ignore_ascii_case("gzip") : return .gzip
+    if tok.equals_ignore_ascii_case("deflate") : return .deflate
+    if tok.equals_ignore_ascii_case("zstd") : return .zstd
+    throw err(.unimplemented, "Unsupported grpc-encoding: %{name.to_string()}")
+}
+
+fn parse_accept_encoding_mask(accept_encoding: local &[u8]) u8 {
+    let mask: u8 = COMP_MASK_IDENTITY
+    let pos: uint = 0
+    let len = accept_encoding.length
+    while pos < len {
+        let seg_start = pos
+        while pos < len && accept_encoding[pos] != ',' : pos++
+        let s = seg_start
+        let e = pos
+        while s < e && (accept_encoding[s] == ' ' || accept_encoding[s] == '\t') : s++
+        while e > s && (accept_encoding[e - 1] == ' ' || accept_encoding[e - 1] == '\t') : e--
+        let tok = accept_encoding.view(s, e - s)
+        if tok.length == 4 {
+            if tok.equals_ignore_ascii_case("gzip") : mask |= COMP_MASK_GZIP
+            else if tok.equals_ignore_ascii_case("zstd") : mask |= COMP_MASK_ZSTD
+        } else if tok.length == 7 && tok.equals_ignore_ascii_case("deflate") {
+            mask |= COMP_MASK_DEFLATE
+        }
+        if pos < len : pos++
+    }
+    return mask
+}
+
+/// Returns true if a `grpc-accept-encoding` header list includes `comp`.
++ fn accepts_compression(accept_encoding: local &[u8], comp: Compression) bool {
+    if comp == .identity : return true
+    return (parse_accept_encoding_mask(accept_encoding) & compression_mask_bit(comp)) != 0
 }
 
 /// Returns true if a `grpc-accept-encoding` header list includes `gzip`.
-+ fn accepts_gzip(accept_encoding: String) bool {
-    let parts = accept_encoding.split(",")
-    each parts as part {
-        if part.trim().lower() == "gzip" : return true
++ fn accepts_gzip(accept_encoding: local &[u8]) bool {
+    return accepts_compression(accept_encoding, .gzip)
+}
+
+/// Encodes an uncompressed `payload` into a 5-byte length-prefixed gRPC frame directly into
+/// caller-owned buffer `out` with zero heap allocations, returning the number of bytes written.
+///
+/// Throws `StatusCode.resource_exhausted` when `payload` exceeds `max_size` or
+/// `StatusCode.invalid_argument` when `out` is smaller than `5 + payload.length`.
++ fn encode_frame_in(payload: local &[u8], out: local mut &[u8], max_size: uint (DEFAULT_MAX_MESSAGE_SIZE)) uint !GrpcError {
+    if max_size > 0 && payload.length > max_size {
+        throw err(.resource_exhausted, "Outgoing message size %{payload.length} exceeds limit %{max_size}")
     }
-    return false
+    if payload.length > 0xffffffff {
+        throw err(.resource_exhausted, "Message length exceeds 32-bit gRPC frame limit")
+    }
+    let total = 5 + payload.length
+    if out.length < total {
+        throw err(.invalid_argument, "Output buffer too small for gRPC frame (need %{total}, got %{out.length})")
+    }
+    out[0] = 0
+    u32.write_big_endian(payload.length.to(u32), out.view(1, 4))
+    if payload.length > 0 {
+        mem.copy(payload, out.view(5, payload.length))
+    }
+    return total
 }
 
 /// Encodes `payload` into a 5-byte length-prefixed gRPC message frame written directly
@@ -58,9 +141,10 @@ use valk.compress
     out.reserve(5 + 64)
     out.write_byte(1)
     out.write_u32_be(0)
-    let comp_len = compress.gzip_into(payload, out) ! {
+    let fmt = compression_format(compression)
+    let comp_len = compress.compress_into(payload, fmt, out) ! {
         out.truncate(start_len)
-        throw err(.internal, "Failed to gzip gRPC message")
+        throw err(.internal, "Failed to compress gRPC message (%{compression_name(compression)})")
     }
     if max_size > 0 && comp_len > max_size {
         out.truncate(start_len)
@@ -128,12 +212,13 @@ use valk.compress
         throw err(.internal, "Received compressed gRPC frame without grpc-encoding")
     }
     let start_len = out.length
-    compress.gunzip_into(raw, out, max_size) ! {
+    let fmt = compression_format(compression)
+    compress.decompress_into(raw, fmt, out, max_size) ! {
         out.truncate(start_len)
         if E == .too_large {
             throw err(.resource_exhausted, "Decompressed message exceeds limit %{max_size}")
         }
-        throw err(.internal, "Failed to gunzip gRPC message")
+        throw err(.internal, "Failed to decompress gRPC message (%{compression_name(compression)})")
     }
     return 5 + msg_len
 }
@@ -160,11 +245,12 @@ use valk.compress
     if compression == .identity {
         throw err(.internal, "Received compressed gRPC frame without grpc-encoding")
     }
-    let decompressed = compress.gunzip(raw, max_size) ! {
+    let fmt = compression_format(compression)
+    let decompressed = compress.decompress(raw, fmt, max_size) ! {
         if E == .too_large {
             throw err(.resource_exhausted, "Decompressed message exceeds limit %{max_size}")
         }
-        throw err(.internal, "Failed to gunzip gRPC message")
+        throw err(.internal, "Failed to decompress gRPC message (%{compression_name(compression)})")
     }
     return (decompressed, 5 + msg_len)
 }

@@ -1,0 +1,438 @@
+// Built-in gRPC Server Reflection (`grpc.reflection.v1` and `grpc.reflection.v1alpha`).
+// Zero external dependencies; encodes/decodes the standard reflection protobuf wire format.
+
+fn pb_write_bytes_field(out: ByteBuffer, field_num: u64, data: local &[u8]) {
+    pb_write_varint(out, (field_num << 3) | 2)
+    pb_write_varint(out, data.length.to(u64))
+    if data.length > 0 : out.write(data)
+}
+
+fn pb_write_varint_field(out: ByteBuffer, field_num: u64, value: u64) {
+    pb_write_varint(out, field_num << 3)
+    pb_write_varint(out, value)
+}
+
+fn pb_read_bytes_slice(data: local &[u8], pos: uint) (local &[u8], uint) !GrpcError {
+    let len_u64, after_len = pb_read_varint(data, pos) !>
+    if len_u64 > (data.length - after_len).to(u64) {
+        throw err(.invalid_argument, "Truncated length-delimited protobuf field")
+    }
+    let len = len_u64.to(uint)
+    return (data.view(after_len, len), after_len + len)
+}
+
+enum ReflectionReqKind: u8 {
+    none (0)
+    file_by_filename (3)
+    file_containing_symbol (4)
+    file_containing_extension (5)
+    all_extension_numbers_of_type (6)
+    list_services (7)
+}
+
+struct ReflectionRequest {
+    host: String ("")
+    kind: ReflectionReqKind (.none)
+    query: String ("")
+}
+
+fn decode_reflection_request(data: local &[u8]) ReflectionRequest !GrpcError {
+    let req = ReflectionRequest {}
+    let pos: uint = 0
+    while pos < data.length {
+        let tag, next = pb_read_varint(data, pos) !>
+        pos = next
+        let field_num = tag >> 3
+        let wire_type = tag & 0x07
+        if wire_type == 2 && (field_num == 1 || field_num == 3 || field_num == 4 || field_num == 6 || field_num == 7) {
+            let slice, after = pb_read_bytes_slice(data, pos) !>
+            let str = slice.to_string()
+            pos = after
+            if field_num == 1 : req.host = str
+            else if field_num == 3 {
+                req.kind = .file_by_filename
+                req.query = str
+            } else if field_num == 4 {
+                req.kind = .file_containing_symbol
+                req.query = str
+            } else if field_num == 6 {
+                req.kind = .all_extension_numbers_of_type
+                req.query = str
+            } else if field_num == 7 {
+                req.kind = .list_services
+                req.query = str
+            }
+        } else if field_num == 5 && wire_type == 2 {
+            let _, after = pb_read_bytes_slice(data, pos) !>
+            req.kind = .file_containing_extension
+            pos = after
+        } else {
+            pos = pb_skip_field(data, pos, wire_type) !>
+        }
+    }
+    return req
+}
+
+fn encode_reflection_error_response(host: String, orig_req: local &[u8], code: StatusCode, message: String) String {
+    let err_buf = ByteBuffer.new(message.bytes + 16)
+    pb_write_varint_field(err_buf, 1, code.to(i32).to(u64))
+    if message.bytes > 0 : pb_write_bytes_field(err_buf, 2, message)
+
+    let out = ByteBuffer.new(host.bytes + orig_req.length + err_buf.length + 24)
+    if host.bytes > 0 : pb_write_bytes_field(out, 1, host)
+    if orig_req.length > 0 : pb_write_bytes_field(out, 2, orig_req)
+    pb_write_bytes_field(out, 7, err_buf.view())
+    return out.into_string()
+}
+
+fn encode_reflection_list_response(host: String, orig_req: local &[u8], services: Array[String]) String {
+    let list_buf = ByteBuffer.new(services.length * 32 + 16)
+    let svc_buf = ByteBuffer.new(64)
+    each services as name {
+        svc_buf.clear()
+        if name.bytes > 0 : pb_write_bytes_field(svc_buf, 1, name)
+        pb_write_bytes_field(list_buf, 1, svc_buf.view())
+    }
+    let out = ByteBuffer.new(host.bytes + orig_req.length + list_buf.length + 24)
+    if host.bytes > 0 : pb_write_bytes_field(out, 1, host)
+    if orig_req.length > 0 : pb_write_bytes_field(out, 2, orig_req)
+    pb_write_bytes_field(out, 6, list_buf.view())
+    return out.into_string()
+}
+
+fn encode_reflection_fd_response(host: String, orig_req: local &[u8], descriptors: Array[String]) String {
+    let fd_buf = ByteBuffer.new(128)
+    each descriptors as raw {
+        pb_write_bytes_field(fd_buf, 1, raw)
+    }
+    let out = ByteBuffer.new(host.bytes + orig_req.length + fd_buf.length + 24)
+    if host.bytes > 0 : pb_write_bytes_field(out, 1, host)
+    if orig_req.length > 0 : pb_write_bytes_field(out, 2, orig_req)
+    pb_write_bytes_field(out, 4, fd_buf.view())
+    return out.into_string()
+}
+
+/// Encodes a `ServerReflectionRequest` querying `list_services`.
++ fn encode_reflection_list_services_request(host: String ("")) String {
+    let out = ByteBuffer.new(host.bytes + 16)
+    if host.bytes > 0 : pb_write_bytes_field(out, 1, host)
+    // field 7: list_services = "" (must still be present on wire to select the oneof)
+    pb_write_bytes_field(out, 7, "")
+    return out.into_string()
+}
+
+/// Encodes a `ServerReflectionRequest` querying `file_by_filename`.
++ fn encode_reflection_file_by_filename_request(filename: String, host: String ("")) String {
+    let out = ByteBuffer.new(host.bytes + filename.bytes + 16)
+    if host.bytes > 0 : pb_write_bytes_field(out, 1, host)
+    pb_write_bytes_field(out, 3, filename)
+    return out.into_string()
+}
+
+/// Encodes a `ServerReflectionRequest` querying `file_containing_symbol`.
++ fn encode_reflection_file_by_symbol_request(symbol: String, host: String ("")) String {
+    let out = ByteBuffer.new(host.bytes + symbol.bytes + 16)
+    if host.bytes > 0 : pb_write_bytes_field(out, 1, host)
+    pb_write_bytes_field(out, 4, symbol)
+    return out.into_string()
+}
+
+fn decode_reflection_error(data: local &[u8]) GrpcError !GrpcError {
+    let code = StatusCode.unknown
+    let msg = ""
+    let pos: uint = 0
+    while pos < data.length {
+        let tag, next = pb_read_varint(data, pos) !>
+        pos = next
+        let field_num = tag >> 3
+        let wire_type = tag & 0x07
+        if field_num == 1 && wire_type == 0 {
+            let v, after = pb_read_varint(data, pos) !>
+            code = status_code_from_int(v.to(i32))
+            pos = after
+        } else if field_num == 2 && wire_type == 2 {
+            let slice, after = pb_read_bytes_slice(data, pos) !>
+            msg = slice.to_string()
+            pos = after
+        } else {
+            pos = pb_skip_field(data, pos, wire_type) !>
+        }
+    }
+    return err(code, msg)
+}
+
+/// Decodes a `ServerReflectionResponse` containing `list_services_response`.
++ fn decode_reflection_list_services_response(data: local &[u8]) Array[String] !GrpcError {
+    let services = Array[String].new()
+    let pos: uint = 0
+    while pos < data.length {
+        let tag, next = pb_read_varint(data, pos) !>
+        pos = next
+        let field_num = tag >> 3
+        let wire_type = tag & 0x07
+        if field_num == 6 && wire_type == 2 {
+            let list_slice, after = pb_read_bytes_slice(data, pos) !>
+            pos = after
+            let lpos: uint = 0
+            while lpos < list_slice.length {
+                let ltag, lnext = pb_read_varint(list_slice, lpos) !>
+                lpos = lnext
+                let lf = ltag >> 3
+                let lw = ltag & 0x07
+                if lf == 1 && lw == 2 {
+                    let svc_slice, safter = pb_read_bytes_slice(list_slice, lpos) !>
+                    lpos = safter
+                    let spos: uint = 0
+                    while spos < svc_slice.length {
+                        let stag, snext = pb_read_varint(svc_slice, spos) !>
+                        spos = snext
+                        if (stag >> 3) == 1 && (stag & 0x07) == 2 {
+                            let name_slice, nafter = pb_read_bytes_slice(svc_slice, spos) !>
+                            services.append(name_slice.to_string())
+                            spos = nafter
+                        } else {
+                            spos = pb_skip_field(svc_slice, spos, stag & 0x07) !>
+                        }
+                    }
+                } else {
+                    lpos = pb_skip_field(list_slice, lpos, lw) !>
+                }
+            }
+        } else if field_num == 7 && wire_type == 2 {
+            let err_slice, after = pb_read_bytes_slice(data, pos) !>
+            pos = after
+            let re = decode_reflection_error(err_slice) !>
+            throw re
+        } else {
+            pos = pb_skip_field(data, pos, wire_type) !>
+        }
+    }
+    return services
+}
+
+/// Decodes a `ServerReflectionResponse` containing `file_descriptor_response`.
++ fn decode_reflection_file_descriptors_response(data: local &[u8]) Array[String] !GrpcError {
+    let descriptors = Array[String].new()
+    let pos: uint = 0
+    while pos < data.length {
+        let tag, next = pb_read_varint(data, pos) !>
+        pos = next
+        let field_num = tag >> 3
+        let wire_type = tag & 0x07
+        if field_num == 4 && wire_type == 2 {
+            let fd_slice, after = pb_read_bytes_slice(data, pos) !>
+            pos = after
+            let fpos: uint = 0
+            while fpos < fd_slice.length {
+                let ftag, fnext = pb_read_varint(fd_slice, fpos) !>
+                fpos = fnext
+                if (ftag >> 3) == 1 && (ftag & 0x07) == 2 {
+                    let raw_slice, rafter = pb_read_bytes_slice(fd_slice, fpos) !>
+                    descriptors.append(raw_slice.to_string())
+                    fpos = rafter
+                } else {
+                    fpos = pb_skip_field(fd_slice, fpos, ftag & 0x07) !>
+                }
+            }
+        } else if field_num == 7 && wire_type == 2 {
+            let err_slice, after = pb_read_bytes_slice(data, pos) !>
+            pos = after
+            let re = decode_reflection_error(err_slice) !>
+            throw re
+        } else {
+            pos = pb_skip_field(data, pos, wire_type) !>
+        }
+    }
+    return descriptors
+}
+
+fn pb_read_first_string(data: local &[u8]) String {
+    let pos: uint = 0
+    while pos < data.length {
+        let tag, next = pb_read_varint(data, pos) ! return ""
+        pos = next
+        if (tag >> 3) == 1 && (tag & 0x07) == 2 {
+            let slice, _ = pb_read_bytes_slice(data, pos) ! return ""
+            return slice.to_string()
+        }
+        pos = pb_skip_field(data, pos, tag & 0x07) ! return ""
+    }
+    return ""
+}
+
+fn qualify_symbol(pkg: String, name: String) String {
+    if pkg.bytes == 0 : return name
+    return "%{pkg}.%{name}"
+}
+
+// Extracts filename and top-level message/enum/service/method symbols from a FileDescriptorProto.
+fn extract_file_descriptor_info(raw: local &[u8]) (String, Array[String]) {
+    let filename = ""
+    let pkg = ""
+    let msg_names = Array[String].new()
+    let enum_names = Array[String].new()
+    let svc_slices = Array[String].new()
+
+    let pos: uint = 0
+    while pos < raw.length {
+        let tag, next = pb_read_varint(raw, pos) ! break
+        pos = next
+        let fnum = tag >> 3
+        let wtype = tag & 0x07
+        if wtype == 2 {
+            let slice, after = pb_read_bytes_slice(raw, pos) ! break
+            pos = after
+            if fnum == 1 : filename = slice.to_string()
+            else if fnum == 2 : pkg = slice.to_string()
+            else if fnum == 4 {
+                let n = pb_read_first_string(slice)
+                if n.bytes > 0 : msg_names.append(n)
+            } else if fnum == 5 {
+                let n = pb_read_first_string(slice)
+                if n.bytes > 0 : enum_names.append(n)
+            } else if fnum == 6 {
+                svc_slices.append(slice.to_string())
+            }
+        } else {
+            pos = pb_skip_field(raw, pos, wtype) ! break
+        }
+    }
+
+    let symbols = Array[String].new()
+    each msg_names as m : symbols.append(qualify_symbol(pkg, m))
+    each enum_names as e : symbols.append(qualify_symbol(pkg, e))
+    each svc_slices as sv {
+        let sname = pb_read_first_string(sv)
+        if sname.bytes == 0 : continue
+        let full_svc = qualify_symbol(pkg, sname)
+        symbols.append(full_svc)
+        // Extract method names (field 2 of ServiceDescriptorProto)
+        let spos: uint = 0
+        while spos < sv.bytes {
+            let stag, snext = pb_read_varint(sv, spos) ! break
+            spos = snext
+            if (stag >> 3) == 2 && (stag & 0x07) == 2 {
+                let mslice, mafter = pb_read_bytes_slice(sv, spos) ! break
+                spos = mafter
+                let mname = pb_read_first_string(mslice)
+                if mname.bytes > 0 : symbols.append("%{full_svc}.%{mname}")
+            } else {
+                spos = pb_skip_field(sv, spos, stag & 0x07) ! break
+            }
+        }
+    }
+    return (filename, symbols)
+}
+
+fn service_name_from_method(method_path: String) ?String {
+    let start: uint = method_path.starts_with("/") ? 1 : 0
+    let slash = method_path.index_of_byte('/', start) ! return null
+    if slash <= start : return null
+    return method_path.range(start, slash - start)
+}
+
+/// Built-in implementation of the standard gRPC Server Reflection protocol
+/// (`grpc.reflection.v1.ServerReflection` and `grpc.reflection.v1alpha.ServerReflection`).
+///
+/// Automatically lists all services registered on the `GrpcServer`, and optionally serves
+/// registered `FileDescriptorProto` binaries for `file_by_filename` and `file_containing_symbol`.
++ class ReflectionService {
+    - server: ?GrpcServer (null)
+    - extra_services: Array[String] (.{})
+    - files_by_name: Map[String] (.{})
+    - files_by_symbol: Map[String] (.{})
+
+    /// Creates a new `ReflectionService`.
+    + static fn new() SELF {
+        return SELF {}
+    }
+
+    /// Adds an explicit service name to `list_services` responses.
+    + fn add_service(service_name: String) {
+        if service_name.bytes == 0 : return
+        if !this.extra_services.contains(service_name) {
+            this.extra_services.append(service_name)
+        }
+    }
+
+    /// Registers a serialized `google.protobuf.FileDescriptorProto` for reflection lookups.
+    /// When `filename` or `symbols` are omitted, they are extracted automatically from the descriptor.
+    + fn add_file_descriptor(descriptor_proto: String, filename: ?String (null), symbols: ?Array[String] (null)) {
+        let extracted_name, extracted_syms = extract_file_descriptor_info(descriptor_proto)
+        let fname = filename ?? extracted_name
+        if fname.bytes > 0 {
+            this.files_by_name.set(fname, descriptor_proto)
+            let sym_list = symbols ?? extracted_syms
+            each sym_list as sym {
+                if sym.bytes > 0 : this.files_by_symbol.set(sym, fname)
+            }
+        }
+    }
+
+    /// Returns the deduplicated list of service names advertised by this reflection service.
+    + fn list_services() Array[String] {
+        let seen = Map[bool].new()
+        let out = Array[String].new()
+        let srv = this.server
+        if isset(srv) {
+            each srv.registered_methods() as path {
+                let svc = service_name_from_method(path) ?? continue
+                if !seen.has(svc) {
+                    seen.set(svc, true)
+                    out.append(svc)
+                }
+            }
+        }
+        each this.extra_services as svc {
+            if !seen.has(svc) {
+                seen.set(svc, true)
+                out.append(svc)
+            }
+        }
+        return out
+    }
+
+    /// Registers both `grpc.reflection.v1.ServerReflection/ServerReflectionInfo` and
+    /// `grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo` on `server`.
+    + fn register(server: GrpcServer) {
+        this.server = server
+        let self = this
+        let handler: BidiStreamHandler = fn(stream: ServerStream) void !GrpcError {
+            self.handle_stream(stream) !>
+        }
+        server.register_bidi_stream("/grpc.reflection.v1.ServerReflection/ServerReflectionInfo", handler)
+        server.register_bidi_stream("/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo", handler)
+    }
+
+    fn handle_stream(stream: ServerStream) !GrpcError {
+        while true {
+            let raw = (stream.recv() !>) ?? break
+            let req = decode_reflection_request(raw) !>
+            let host = req.host.bytes > 0 ? req.host : stream.ctx.authority
+            if req.kind == .list_services {
+                let svcs = this.list_services()
+                stream.send(encode_reflection_list_response(host, raw, svcs)) !>
+            } else if req.kind == .file_by_filename {
+                let fd = this.files_by_name.get(req.query) ! null
+                if isset(fd) {
+                    let list = Array[String]{ fd }
+                    stream.send(encode_reflection_fd_response(host, raw, list)) !>
+                } else {
+                    stream.send(encode_reflection_error_response(host, raw, .not_found, "File not found: %{req.query}")) !>
+                }
+            } else if req.kind == .file_containing_symbol {
+                let sym = req.query.starts_with(".") ? req.query.range(1, req.query.bytes - 1) : req.query
+                let fname = this.files_by_symbol.get(sym) ! null
+                let fd = isset(fname) ? (this.files_by_name.get(fname) ! null) : null
+                if isset(fd) {
+                    let list = Array[String]{ fd }
+                    stream.send(encode_reflection_fd_response(host, raw, list)) !>
+                } else {
+                    stream.send(encode_reflection_error_response(host, raw, .not_found, "Symbol not found: %{req.query}")) !>
+                }
+            } else {
+                stream.send(encode_reflection_error_response(host, raw, .unimplemented, "Unsupported reflection request")) !>
+            }
+        }
+    }
+}

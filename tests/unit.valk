@@ -372,4 +372,167 @@ test "Health protobuf wire codec and GrpcServer introspection / call_unary guard
         client_cert_file: "only-cert.pem"
     }) ! { bad_mtls = E.code == .invalid_argument }
     assert(bad_mtls)
+
+    let empty_pool = false
+    grpc.GrpcClient.connect_pool(Array[String]{}) ! { empty_pool = E.code == .invalid_argument }
+    assert(empty_pool)
+}
+
+test "Deflate, zstd compression framing, accepts_compression, encode_frame_in, and format_timeout_ms_in" {
+    assert(grpc.compression_name(.identity) == "identity")
+    assert(grpc.compression_name(.gzip) == "gzip")
+    assert(grpc.compression_name(.deflate) == "deflate")
+    assert(grpc.compression_name(.zstd) == "zstd")
+
+    assert((grpc.compression_from_name("gzip") ! .identity) == .gzip)
+    assert((grpc.compression_from_name(" DEFLATE ") ! .identity) == .deflate)
+    assert((grpc.compression_from_name("Zstd") ! .identity) == .zstd)
+
+    assert(grpc.accepts_compression("identity, gzip, deflate, zstd", .gzip))
+    assert(grpc.accepts_compression("identity, gzip, deflate, zstd", .deflate))
+    assert(grpc.accepts_compression("identity, gzip, deflate, zstd", .zstd))
+    assert(!grpc.accepts_compression("identity,gzip", .zstd))
+    assert(!grpc.accepts_compression("identity,gzip", .deflate))
+    assert(grpc.accepts_compression("", .identity))
+
+    let payload = "compressible gRPC frame body ".repeat(40)
+    // Deflate round-trip (simple + _into)
+    let def_frame = grpc.encode_frame(payload, .deflate) ! { assert(false) return }
+    assert(def_frame[0] == 1 && def_frame.bytes < payload.bytes)
+    let def_msg, def_used = (grpc.decode_frame(def_frame, .deflate) ! { assert(false) return }) ?? { assert(false) return }
+    assert(def_msg == payload && def_used == def_frame.bytes)
+
+    let buf = ByteBuffer.new(64)
+    let def_n = grpc.encode_frame_into(payload, buf, .deflate) ! { assert(false) return }
+    assert(def_n == buf.length)
+    let out = ByteBuffer.new(64)
+    let def_dec = (grpc.decode_frame_into(buf.view(), out, .deflate) ! { assert(false) return }) ?? { assert(false) return }
+    assert(def_dec == def_n && out.view().equals(payload))
+
+    // Zstd round-trip (simple + _into)
+    let zst_frame = grpc.encode_frame(payload, .zstd) ! { assert(false) return }
+    assert(zst_frame[0] == 1 && zst_frame.bytes < payload.bytes)
+    let zst_msg, zst_used = (grpc.decode_frame(zst_frame, .zstd) ! { assert(false) return }) ?? { assert(false) return }
+    assert(zst_msg == payload && zst_used == zst_frame.bytes)
+
+    buf.clear()
+    let zst_n = grpc.encode_frame_into(payload, buf, .zstd) ! { assert(false) return }
+    out.clear()
+    let zst_dec = (grpc.decode_frame_into(buf.view(), out, .zstd) ! { assert(false) return }) ?? { assert(false) return }
+    assert(zst_dec == zst_n && out.view().equals(payload))
+
+    // Decompression bomb guard -> RESOURCE_EXHAUSTED
+    let zst_over = false
+    grpc.decode_frame(zst_frame, .zstd, 64) ! { zst_over = E.code == .resource_exhausted }
+    assert(zst_over)
+
+    let def_over = false
+    grpc.decode_frame(def_frame, .deflate, 64) ! { def_over = E.code == .resource_exhausted }
+    assert(def_over)
+
+    // Stack-buffer zero-alloc encode_frame_in
+    let stack = [u8]{ 0 x 64 }
+    let written = grpc.encode_frame_in("stack-msg", stack) ! { assert(false) return }
+    assert(written == 14 && stack[0] == 0)
+    let sdec, sused = (grpc.decode_frame(stack.view(0, written)) ! { assert(false) return }) ?? { assert(false) return }
+    assert(sdec == "stack-msg" && sused == written)
+
+    let small_stack = [u8]{ 0 x 4 }
+    let too_small = false
+    grpc.encode_frame_in("abc", small_stack) ! { too_small = E.code == .invalid_argument }
+    assert(too_small)
+
+    // format_timeout_ms_in stack formatting
+    let tbuf = [u8]{ 0 x 10 }
+    let tn = grpc.format_timeout_ms_in(1500, tbuf)
+    assert(tbuf.view(0, tn).equals("1500m"))
+    let tn0 = grpc.format_timeout_ms_in(0, tbuf)
+    assert(tbuf.view(0, tn0).equals("1n"))
+}
+
+test "RichStatus (google.rpc.Status) details encoding/decoding and RetryPolicy backoff" {
+    let rs = grpc.RichStatus {
+        code: .invalid_argument
+        message: "validation failed"
+    }
+    rs.add_detail("type.googleapis.com/google.rpc.BadRequest", "\x0a\x04name")
+    rs.add_detail("type.googleapis.com/google.rpc.ErrorInfo", "\x0a\x03BAD")
+
+    let e = rs.to_error()
+    assert(e.code == .invalid_argument && e.message == "validation failed" && e.details.bytes > 0)
+    let decoded = grpc.RichStatus.decode(e.details) ! { assert(false) return }
+    assert(decoded.code == .invalid_argument && decoded.message == "validation failed")
+    assert(decoded.details.length == 2)
+    let d0 = decoded.details.get(0) ! { assert(false) return }
+    let d1 = decoded.details.get(1) ! { assert(false) return }
+    assert(d0.type_url == "type.googleapis.com/google.rpc.BadRequest" && d0.value == "\x0a\x04name")
+    assert(d1.type_url == "type.googleapis.com/google.rpc.ErrorInfo" && d1.value == "\x0a\x03BAD")
+
+    // GrpcError.with_rich_details / rich_details helpers
+    let e2 = grpc.err(.failed_precondition, "locked").with_rich_details(Array[grpc.StatusDetail]{
+        .{ type_url: "type.googleapis.com/custom.Lock", value: "lock-1" }
+    })
+    let dets = e2.rich_details() ! { assert(false) return }
+    assert(dets.length == 1 && (dets.get(0) ! grpc.StatusDetail {}).value == "lock-1")
+    assert((grpc.err(.not_found, "none").rich_details() ! Array[grpc.StatusDetail]{}).length == 0)
+
+    // RetryPolicy defaults and custom codes
+    let p = grpc.RetryPolicy {
+        max_attempts: 4
+        initial_backoff_ms: 50
+        max_backoff_ms: 150
+        backoff_multiplier: 2.0
+        jitter: 0.0
+    }
+    assert(p.is_retryable(.unavailable))
+    assert(p.is_retryable(.resource_exhausted))
+    assert(!p.is_retryable(.invalid_argument))
+    assert(!p.is_retryable(.permission_denied))
+    assert(p.backoff_ms(0) == 50)
+    assert(p.backoff_ms(1) == 100)
+    assert(p.backoff_ms(2) == 150) // clamped to max_backoff_ms
+    assert(p.backoff_ms(5) == 150)
+
+    let pj = grpc.RetryPolicy {
+        max_attempts: 3
+        initial_backoff_ms: 100
+        max_backoff_ms: 500
+        backoff_multiplier: 2.0
+        jitter: 0.25
+        retryable_codes: Array[grpc.StatusCode]{ .aborted }
+    }
+    assert(pj.is_retryable(.aborted) && !pj.is_retryable(.unavailable))
+    let d_j = pj.backoff_ms(0)
+    assert(d_j >= 75 && d_j <= 125)
+}
+
+test "gRPC-Web content-type and trailer frame encoding/decoding" {
+    assert(grpc.is_valid_grpc_web_content_type("application/grpc-web"))
+    assert(grpc.is_valid_grpc_web_content_type("application/grpc-web+proto"))
+    assert(grpc.is_valid_grpc_web_content_type("application/grpc-web;charset=utf-8"))
+    assert(grpc.is_valid_grpc_web_content_type("application/grpc-web-text"))
+    assert(grpc.is_valid_grpc_web_content_type("application/grpc-web-text+proto"))
+    assert(!grpc.is_valid_grpc_web_content_type("application/grpc"))
+    assert(!grpc.is_valid_grpc_web_content_type("application/grpc-webfoo"))
+    assert(grpc.is_grpc_web_text_content_type("application/grpc-web-text+proto"))
+    assert(!grpc.is_grpc_web_text_content_type("application/grpc-web+proto"))
+
+    let trl = grpc.Metadata.new()
+    trl.set("grpc-status", "0")
+    trl.set("x-custom", "val-1")
+    let raw = grpc.encode_grpc_web_trailers(trl)
+    assert(raw[0] == 0x80)
+    let dec, used = (grpc.decode_grpc_web_trailers(raw) ! { assert(false) return }) ?? { assert(false) return }
+    assert(used == raw.bytes)
+    assert((dec.get("grpc-status") ?? "") == "0")
+    assert((dec.get("x-custom") ?? "") == "val-1")
+
+    // Incomplete trailer frame returns null
+    let partial = grpc.decode_grpc_web_trailers(raw.range(0, 6)) ! { assert(false) return }
+    assert(!isset(partial))
+
+    // Wrong flag throws internal error
+    let bad_flag = false
+    grpc.decode_grpc_web_trailers("\x00\x00\x00\x00\x00") ! { bad_flag = E.code == .internal }
+    assert(bad_flag)
 }

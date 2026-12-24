@@ -20,33 +20,31 @@ use valk.crypto
 
     /// Appends a key/value entry without removing existing entries for `key`.
     + fn append(key: String, value: String) {
-        this.keys.append(key.lower())
+        this.keys.append(ascii_lower_if_needed(key))
         this.values.append(value)
     }
 
     /// Replaces all entries for `key` with a single `value`.
     + fn set(key: String, value: String) $offset_assign $set_key {
-        let lower = key.lower()
+        let lower = ascii_lower_if_needed(key)
         this.remove(lower)
         this.keys.append(lower)
         this.values.append(value)
     }
 
     /// Returns the first value for `key`, or `null` when absent.
-    + fn get(key: String) ?String {
-        let lower = key.lower()
+    + fn get(key: local &[u8]) ?String {
         each this.keys as k, i {
-            if k == lower : return this.values.get(i) ! null
+            if k.bytes == key.length && key.equals_ignore_ascii_case(k) : return this.values.get(i) ! null
         }
         return null
     }
 
     /// Returns all values associated with `key` in insertion order.
-    + fn get_all(key: String) Array[String] {
-        let lower = key.lower()
+    + fn get_all(key: local &[u8]) Array[String] {
         let out = Array[String].new()
         each this.keys as k, i {
-            if k == lower {
+            if k.bytes == key.length && key.equals_ignore_ascii_case(k) {
                 let v = this.values.get(i) ! continue
                 out.append(v)
             }
@@ -55,18 +53,20 @@ use valk.crypto
     }
 
     /// Returns true if at least one entry exists for `key`.
-    + fn has(key: String) bool {
-        return isset(this.get(key))
+    + fn has(key: local &[u8]) bool {
+        each this.keys as k {
+            if k.bytes == key.length && key.equals_ignore_ascii_case(k) : return true
+        }
+        return false
     }
 
     /// Removes all entries matching `key`.
-    + fn remove(key: String) {
-        let lower = key.lower()
+    + fn remove(key: local &[u8]) {
         let i = this.keys.length
         while i > 0 {
             i--
             let k = this.keys.get(i) ! continue
-            if k == lower {
+            if k.bytes == key.length && key.equals_ignore_ascii_case(k) {
                 this.keys.remove(i)
                 this.values.remove(i)
             }
@@ -139,8 +139,18 @@ use valk.crypto
     }
 }
 
+fn ascii_lower_if_needed(s: String) String {
+    let i: uint = 0
+    while i < s.bytes {
+        let c = s[i]
+        if c >= 'A' && c <= 'Z' : return s.lower()
+        i++
+    }
+    return s
+}
+
 fn normalize_bin_key(key: String) String {
-    let lower = key.lower()
+    let lower = ascii_lower_if_needed(key)
     if lower.ends_with("-bin") : return lower
     return lower + "-bin"
 }
@@ -150,10 +160,10 @@ fn decode_bin_header(raw: String) String !GrpcError {
 }
 
 /// Returns true if `key` is a valid lowercase gRPC metadata header name.
-+ fn is_valid_metadata_key(key: String) bool {
-    if key.bytes == 0 || key.starts_with(":") : return false
++ fn is_valid_metadata_key(key: local &[u8]) bool {
+    if key.length == 0 || key[0] == ':' : return false
     let i: uint = 0
-    while i < key.bytes {
+    while i < key.length {
         let c = key[i]
         let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
         if !ok : return false
@@ -165,15 +175,7 @@ fn decode_bin_header(raw: String) String !GrpcError {
 /// Returns true if `value` is a safe HTTP/2 metadata header value (no NUL, CR, LF,
 /// or non-printable control characters).
 + fn is_valid_metadata_value(value: local &[u8]) bool {
-    let i: uint = 0
-    while i < value.length {
-        let c = value[i]
-        if c == 0 || c == '\r' || c == '\n' || (c < 0x20 && c != '\t') || c == 0x7F {
-            return false
-        }
-        i++
-    }
-    return true
+    return !value.has_ascii_control(true)
 }
 
 /// Returns true if `content_type` is a valid gRPC content-type (`application/grpc`,
@@ -225,18 +227,20 @@ fn is_reserved_transport_header_view(key: local &[u8]) bool {
 + fn percent_encode_into(msg: local &[u8], out: ByteBuffer) uint {
     let start = out.length
     let hex = "0123456789ABCDEF"
+    let span: uint = 0
     let i: uint = 0
     while i < msg.length {
         let b = msg[i]
         if b < 0x20 || b > 0x7E || b == '%' {
+            if i > span : out.write(msg.view(span, i - span))
             out.write_byte('%')
             out.write_byte(hex[(b >> 4).to(uint)])
             out.write_byte(hex[(b & 0x0F).to(uint)])
-        } else {
-            out.write_byte(b)
+            span = i + 1
         }
         i++
     }
+    if span < msg.length : out.write(msg.view(span, msg.length - span))
     return out.length - start
 }
 
@@ -263,19 +267,21 @@ fn is_reserved_transport_header_view(key: local &[u8]) bool {
 /// and returns the number of bytes written.
 + fn percent_decode_into(encoded: local &[u8], out: ByteBuffer) uint {
     let start = out.length
+    let span: uint = 0
     let i: uint = 0
     while i < encoded.length {
-        let b = encoded[i]
-        if b == '%' && i + 2 < encoded.length && encoded[i + 1].is_hex() && encoded[i + 2].is_hex() {
+        if encoded[i] == '%' && i + 2 < encoded.length && encoded[i + 1].is_hex() && encoded[i + 2].is_hex() {
+            if i > span : out.write(encoded.view(span, i - span))
             let hi = encoded[i + 1].hex_byte_to_hex_value()
             let lo = encoded[i + 2].hex_byte_to_hex_value()
             out.write_byte(((hi << 4) | lo).to(u8))
             i += 3
+            span = i
         } else {
-            out.write_byte(b)
             i++
         }
     }
+    if span < encoded.length : out.write(encoded.view(span, encoded.length - span))
     return out.length - start
 }
 
@@ -287,38 +293,77 @@ fn is_reserved_transport_header_view(key: local &[u8]) bool {
     return out.into_string()
 }
 
+/// Formats a timeout in milliseconds as a gRPC `grpc-timeout` header value directly into `out`
+/// (up to 9 bytes, e.g. `"500m"`, `"30S"`), returning the number of bytes written.
++ fn format_timeout_ms_in(timeout_ms: uint, out: local mut &[u8]) uint {
+    let val = timeout_ms
+    let unit: u8 = 'm'
+    if val == 0 {
+        val = 1
+        unit = 'n'
+    } else if val > 99_999_999 {
+        val = (val + 999) / 1000
+        unit = 'S'
+        if val > 99_999_999 {
+            val = (val + 59) / 60
+            unit = 'M'
+            if val > 99_999_999 {
+                val = (val + 59) / 60
+                unit = 'H'
+                if val > 99_999_999 : val = 99_999_999
+            }
+        }
+    }
+    let tmp = [u8]{ 0 x 10 }
+    let n: uint = 0
+    let v = val
+    while true {
+        tmp[n] = ('0' + (v % 10).to(u8))
+        n++
+        v /= 10
+        if v == 0 : break
+    }
+    let total = n + 1
+    if out.length < total : return 0
+    let i: uint = 0
+    while i < n {
+        out[i] = tmp[n - 1 - i]
+        i++
+    }
+    out[n] = unit
+    return total
+}
+
 /// Formats a timeout in milliseconds as a gRPC `grpc-timeout` header value (e.g. `"500m"`, `"30S"`).
 + fn format_timeout_ms(timeout_ms: uint) String {
-    if timeout_ms == 0 : return "1n"
-    if timeout_ms <= 99_999_999 : return "%{timeout_ms}m"
-    let secs = (timeout_ms + 999) / 1000
-    if secs <= 99_999_999 : return "%{secs}S"
-    let mins = (secs + 59) / 60
-    if mins <= 99_999_999 : return "%{mins}M"
-    let hours = (mins + 59) / 60
-    if hours > 99_999_999 : hours = 99_999_999
-    return "%{hours}H"
+    let buf = [u8]{ 0 x 10 }
+    let n = format_timeout_ms_in(timeout_ms, buf)
+    return buf.view(0, n).to_string()
 }
 
 /// Parses a gRPC `grpc-timeout` header value into milliseconds.
 /// Supports units `H` (hours), `M` (minutes), `S` (seconds), `m` (milliseconds),
 /// `u` (microseconds), and `n` (nanoseconds).
-+ fn parse_timeout_ms(value: String) uint !GrpcError {
-    let s = value.trim()
-    if s.bytes < 2 || s.bytes > 9 {
-        throw err(.invalid_argument, "Invalid grpc-timeout value: %{value}")
++ fn parse_timeout_ms(value: local &[u8]) uint !GrpcError {
+    let start: uint = 0
+    let end = value.length
+    while start < end && (value[start] == ' ' || value[start] == '\t') : start++
+    while end > start && (value[end - 1] == ' ' || value[end - 1] == '\t') : end--
+    let slen = end - start
+    if slen < 2 || slen > 9 {
+        throw err(.invalid_argument, "Invalid grpc-timeout value: %{value.to_string()}")
     }
-    let unit = s[s.bytes - 1]
-    let num_str = s.range(0, s.bytes - 1)
-    let i: uint = 0
-    while i < num_str.bytes {
-        let c = num_str[i]
+    let unit = value[end - 1]
+    let amount: uint = 0
+    let i = start
+    while i < end - 1 {
+        let c = value[i]
         if c < '0' || c > '9' {
-            throw err(.invalid_argument, "Invalid grpc-timeout digits: %{value}")
+            throw err(.invalid_argument, "Invalid grpc-timeout digits: %{value.to_string()}")
         }
+        amount = amount * 10 + (c - '0').to(uint)
         i++
     }
-    let amount = num_str.to_uint() ! throw err(.invalid_argument, "Invalid grpc-timeout number: %{value}")
     return match unit : uint {
         'H' => amount * 3_600_000
         'M' => amount * 60_000
@@ -326,6 +371,6 @@ fn is_reserved_transport_header_view(key: local &[u8]) bool {
         'm' => amount
         'u' => amount == 0 ? 0 : (amount + 999) / 1_000
         'n' => amount == 0 ? 0 : (amount + 999_999) / 1_000_000
-        default => throw err(.invalid_argument, "Invalid grpc-timeout unit in: %{value}")
+        default => throw err(.invalid_argument, "Invalid grpc-timeout unit in: %{value.to_string()}")
     }
 }

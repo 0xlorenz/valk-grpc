@@ -44,8 +44,20 @@ use valk.crypto
     + auto_reconnect: bool (false)
     /// Default request compression algorithm.
     + compression: Compression (.identity)
+    /// Default unary retry policy (null disables automatic retries).
+    + retry_policy: ?RetryPolicy (null)
+    /// Number of HTTP/2 connections to maintain per target (0 or 1 uses a single connection).
+    + pool_size: uint (1)
     /// `user-agent` header value sent on RPCs.
     + user_agent: String ("valk-grpc/0.1")
+}
+
+class PoolEntry {
+    conn: ClientH2Conn
+    host: String
+    port: u16
+    use_tls: bool
+    authority: String
 }
 
 class PendingPing {
@@ -63,6 +75,7 @@ class PendingPing {
     - compression: Compression (.identity)
     - max_send_size: uint (DEFAULT_MAX_MESSAGE_SIZE)
     - deadline_ms: uint (0)
+    - cancel_token: ?sync.CancelToken (null)
     - send_window: int (H2_DEFAULT_WINDOW)
     - recv_window: int (H2_TARGET_WINDOW)
     - target_window: uint (H2_TARGET_WINDOW)
@@ -89,7 +102,8 @@ class PendingPing {
         this.check_deadline() !>
         let terr = this.transport_error
         if isset(terr) : throw terr
-        let frame_buf = ByteBuffer.new(this.compression == .identity ? (5 + payload.length) : 64)
+        let frame_buf = take_grpc_resp_buf()
+        defer give_grpc_resp_buf(frame_buf)
         encode_frame_into(payload, frame_buf, this.compression, this.max_send_size) !>
         this.conn.send_stream_data(this, frame_buf.view(), false) !>
     }
@@ -218,6 +232,14 @@ class PendingPing {
         return this.resp_trailers
     }
 
+    /// Returns true if the stream has been cancelled locally or via its `CancelToken`.
+    + fn is_cancelled() bool {
+        let ct = this.cancel_token
+        if isset(ct) && ct.is_cancelled() : return true
+        let terr = this.transport_error
+        return isset(terr) && terr.code == .cancelled
+    }
+
     /// Cancels the active RPC stream by sending HTTP/2 `RST_STREAM(CANCEL)`.
     + fn cancel() {
         if this.remote_eof : return
@@ -229,6 +251,15 @@ class PendingPing {
     }
 
     fn check_deadline() !GrpcError {
+        let ct = this.cancel_token
+        if isset(ct) && ct.is_cancelled() {
+            if !this.remote_eof {
+                this.remote_eof = true
+                this.transport_error = err(.cancelled, "RPC cancelled")
+                this.conn.cancel_stream(this.stream_id, this)
+            }
+            throw err(.cancelled, "RPC cancelled")
+        }
         if this.deadline_ms == 0 : return
         if time.mono_ms() >= this.deadline_ms {
             if !this.remote_eof {
@@ -240,6 +271,7 @@ class PendingPing {
     }
 
     fn wait_step() !GrpcError {
+        this.check_deadline() !>
         if this.deadline_ms > 0 {
             let now = time.mono_ms()
             if now >= this.deadline_ms {
@@ -247,9 +279,11 @@ class PendingPing {
             }
             let rem = this.deadline_ms - now
             this.waker.wait(rem)
+            this.check_deadline() !>
             return
         }
         this.waker.wait(0)
+        this.check_deadline() !>
     }
 
     fn verify_final_status() !GrpcError {
@@ -277,7 +311,7 @@ class PendingPing {
 
     fn wake_window_waiters() {
         while this.send_window_waiters.length > 0 {
-            let w = this.send_window_waiters.pop_first() ! break
+            let w = this.send_window_waiters.pop_last() ! break
             w.wake()
         }
     }
@@ -312,7 +346,7 @@ class ClientH2Conn {
     ping_seq: u64 (0)
     pending_pings: Array[PendingPing] (.{})
     write_busy: bool (false)
-    write_waiters: Array[sync.Waker] (.{})
+    write_waiters: Deque[sync.Waker] (.{})
     window_waiters: Array[sync.Waker] (.{})
 
     static fn dial(host: String, port: u16, use_tls: bool, authority: String, opts: ClientOptions) SELF !GrpcError {
@@ -388,7 +422,7 @@ class ClientH2Conn {
                 time.sleep_ms(1)
                 continue
             }
-            this.write_waiters.append(w)
+            this.write_waiters.push_back(w)
             w.wait()
         }
         this.write_busy = true
@@ -397,7 +431,7 @@ class ClientH2Conn {
     fn unlock_write() {
         this.write_busy = false
         if this.write_waiters.length > 0 {
-            let w = this.write_waiters.pop_first() ! return
+            let w = this.write_waiters.pop_front() ! return
             w.wake()
         }
     }
@@ -431,16 +465,14 @@ class ClientH2Conn {
 
     fn wake_window_waiters() {
         while this.window_waiters.length > 0 {
-            let w = this.window_waiters.pop_first() ! break
+            let w = this.window_waiters.pop_last() ! break
             w.wake()
         }
     }
 
     fn wake_pending_pings() {
-        while this.pending_pings.length > 0 {
-            let p = this.pending_pings.pop_first() ! break
-            p.waker.wake()
-        }
+        each this.pending_pings as p : p.waker.wake()
+        this.pending_pings.clear()
     }
 
     fn remove_pending_ping(target: PendingPing) {
@@ -480,13 +512,11 @@ class ClientH2Conn {
         let pending = PendingPing { id: pid, waker: w }
         this.pending_pings.append(pending)
 
-        let payload = ByteBuffer.new(8)
-        payload.write_u64_be(pid)
         let start_ms = time.mono_ms()
 
         this.lock_write()
         this.write_buf.clear()
-        h2_encode_ping(this.write_buf, payload.view(), false)
+        h2_encode_ping_u64(this.write_buf, pid, false)
         this.write_raw_locked(this.write_buf.view()) ! {
             this.unlock_write()
             this.remove_pending_ping(pending)
@@ -544,10 +574,10 @@ class ClientH2Conn {
         this.con.close() ! {}
     }
 
-    fn build_request_headers(method: String, options: ?CallOptions) (Array[HeaderField], Compression, uint, uint, uint) !GrpcError {
+    fn build_request_headers(method: String, options: ?CallOptions, prev_attempts: uint (0), override_timeout_ms: uint (0)) (Array[HeaderField], Compression, uint, uint, uint) !GrpcError {
         let path = normalize_method_path(method)
         let comp = isset(options) ? options.compression : this.opts.compression
-        let timeout_ms = (isset(options) && options.timeout_ms > 0) ? options.timeout_ms : this.opts.default_timeout_ms
+        let timeout_ms = override_timeout_ms > 0 ? override_timeout_ms : ((isset(options) && options.timeout_ms > 0) ? options.timeout_ms : this.opts.default_timeout_ms)
         let max_recv = (isset(options) && options.max_recv_size > 0) ? options.max_recv_size : this.opts.max_recv_message_size
         let max_send = (isset(options) && options.max_send_size > 0) ? options.max_send_size : this.opts.max_send_message_size
         let deadline_ms: uint = timeout_ms > 0 ? time.mono_ms() + timeout_ms : 0
@@ -560,13 +590,16 @@ class ClientH2Conn {
             .{ name: "content-type", value: "application/grpc" },
             .{ name: "te", value: "trailers" },
             .{ name: "user-agent", value: this.opts.user_agent },
-            .{ name: "grpc-accept-encoding", value: "identity,gzip" },
+            .{ name: "grpc-accept-encoding", value: "identity,gzip,deflate,zstd" },
         }
         if comp != .identity {
             fields.append(.{ name: "grpc-encoding", value: compression_name(comp) })
         }
         if timeout_ms > 0 {
             fields.append(.{ name: "grpc-timeout", value: format_timeout_ms(timeout_ms), never_index: true })
+        }
+        if prev_attempts > 0 {
+            fields.append(.{ name: "grpc-previous-rpc-attempts", value: prev_attempts.to_string(), never_index: true })
         }
         if isset(options) {
             let md = options.metadata
@@ -585,9 +618,17 @@ class ClientH2Conn {
     }
 
     fn open_stream(method: String, options: ?CallOptions, end_stream: bool) ClientStream !GrpcError {
+        let cancel_tok = isset(options) ? options.cancel : null
+        if isset(cancel_tok) && cancel_tok.is_cancelled() {
+            throw err(.cancelled, "RPC cancelled")
+        }
         if this.closed || this.goaway : throw err(.unavailable, "gRPC connection is closed")
         let fields, comp, max_recv, max_send, deadline_ms = this.build_request_headers(method, options) !>
         let waker = sync.Waker.new() ! throw err(.internal, "Failed to create stream waker")
+        if isset(cancel_tok) {
+            let wake_target = waker
+            cancel_tok.on_cancel(fn() { wake_target.wake() })
+        }
 
         this.lock_write()
         if this.closed || this.goaway {
@@ -608,6 +649,7 @@ class ClientH2Conn {
             compression: comp
             max_send_size: max_send
             deadline_ms: deadline_ms
+            cancel_token: cancel_tok
             send_window: this.peer_settings.initial_window_size.to(int)
             recv_window: this.target_stream_window.to(int)
             target_window: this.target_stream_window
@@ -630,13 +672,22 @@ class ClientH2Conn {
 
     // Pre-validates and encodes `request` BEFORE opening a stream, and coalesces
     // HEADERS + DATA(END_STREAM) into a single write syscall when it fits in one frame & window.
-    fn open_stream_with_request(method: String, request: local &[u8], options: ?CallOptions) ClientStream !GrpcError {
+    fn open_stream_with_request(method: String, request: local &[u8], options: ?CallOptions, prev_attempts: uint (0), override_timeout_ms: uint (0)) ClientStream !GrpcError {
+        let cancel_tok = isset(options) ? options.cancel : null
+        if isset(cancel_tok) && cancel_tok.is_cancelled() {
+            throw err(.cancelled, "RPC cancelled")
+        }
         if this.closed || this.goaway : throw err(.unavailable, "gRPC connection is closed")
-        let fields, comp, max_recv, max_send, deadline_ms = this.build_request_headers(method, options) !>
-        let frame_buf = ByteBuffer.new(comp == .identity ? (5 + request.length) : 64)
+        let fields, comp, max_recv, max_send, deadline_ms = this.build_request_headers(method, options, prev_attempts, override_timeout_ms) !>
+        let frame_buf = take_grpc_resp_buf()
+        defer give_grpc_resp_buf(frame_buf)
         encode_frame_into(request, frame_buf, comp, max_send) !>
         let frame = frame_buf.view()
         let waker = sync.Waker.new() ! throw err(.internal, "Failed to create stream waker")
+        if isset(cancel_tok) {
+            let wake_target = waker
+            cancel_tok.on_cancel(fn() { wake_target.wake() })
+        }
 
         this.lock_write()
         if this.closed || this.goaway {
@@ -657,6 +708,7 @@ class ClientH2Conn {
             compression: comp
             max_send_size: max_send
             deadline_ms: deadline_ms
+            cancel_token: cancel_tok
             send_window: this.peer_settings.initial_window_size.to(int)
             recv_window: this.target_stream_window.to(int)
             target_window: this.target_stream_window
@@ -723,6 +775,11 @@ class ClientH2Conn {
                     if wait_ms == 0 || rem < wait_ms : wait_ms = rem
                 }
                 let w = sync.Waker.new() ! throw err(.internal, "Failed to allocate flow-control waker")
+                let ct = st.cancel_token
+                if isset(ct) {
+                    let wake_w = w
+                    ct.on_cancel(fn() { wake_w.wake() })
+                }
                 let on_conn = this.send_window <= 0
                 if on_conn {
                     this.window_waiters.append(w)
@@ -736,6 +793,8 @@ class ClientH2Conn {
                     if this.send_window <= 0 || st.send_window <= 0 {
                         throw err(.deadline_exceeded, "Flow-control send timeout")
                     }
+                } else {
+                    st.check_deadline() !>
                 }
             }
             if this.closed : throw err(.unavailable, "Connection closed while sending")
@@ -824,11 +883,9 @@ class ClientH2Conn {
                 this.keepalive_ping_id = this.ping_seq
                 this.keepalive_ping_pending = true
                 this.keepalive_ping_sent_ms = now
-                let payload = ByteBuffer.new(8)
-                payload.write_u64_be(this.keepalive_ping_id)
                 this.lock_write()
                 this.write_buf.clear()
-                h2_encode_ping(this.write_buf, payload.view(), false)
+                h2_encode_ping_u64(this.write_buf, this.keepalive_ping_id, false)
                 this.write_raw_locked(this.write_buf.view()) ! {
                     this.unlock_write()
                     this.fail_all(err(.unavailable, "Failed sending keepalive PING"))
@@ -1280,6 +1337,8 @@ class ClientH2Conn {
 /// Multiplexed gRPC HTTP/2 client supporting cleartext `h2c` and TLS ALPN `h2`.
 + class GrpcClient {
     - conn: ClientH2Conn
+    - pool: Array[PoolEntry] (.{})
+    - rr_index: uint (0)
     - host: String
     - port: u16
     - use_tls: bool
@@ -1291,14 +1350,42 @@ class ClientH2Conn {
 
     /// Connects to a gRPC server at `target` (e.g. `"127.0.0.1:50051"`, `"[::1]:50051"`,
     /// `"http://host:port"`, `"https://host:port"`, or `"dns:///host:port"`).
+    /// Set `ClientOptions.pool_size > 1` to open multiple pooled HTTP/2 connections.
     + static fn connect(target: String, options: ?ClientOptions (null)) SELF !GrpcError {
         let opts = options ?? ClientOptions {}
         let host, port, use_tls = parse_grpc_target(target, opts.tls) !>
         let default_auth = format_authority(host, port)
         let authority = opts.authority ?? default_auth
-        let conn = ClientH2Conn.dial(host, port, use_tls, authority, opts) !>
+        let count: uint = opts.pool_size > 1 ? opts.pool_size : 1
+        let first = ClientH2Conn.dial(host, port, use_tls, authority, opts) !>
+        let pool = Array[PoolEntry].new()
+        if count > 1 {
+            pool.append(PoolEntry {
+                conn: first
+                host: host
+                port: port
+                use_tls: use_tls
+                authority: authority
+            })
+            let i: uint = 1
+            while i < count {
+                let extra = ClientH2Conn.dial(host, port, use_tls, authority, opts) ! {
+                    each pool as e : e.conn.close()
+                    throw E
+                }
+                pool.append(PoolEntry {
+                    conn: extra
+                    host: host
+                    port: port
+                    use_tls: use_tls
+                    authority: authority
+                })
+                i++
+            }
+        }
         return SELF {
-            conn: conn
+            conn: first
+            pool: pool
             host: host
             port: port
             use_tls: use_tls
@@ -1307,14 +1394,70 @@ class ClientH2Conn {
         }
     }
 
-    /// True if the client or its underlying HTTP/2 connection is closed.
-    + get is_closed: bool {
-        return this.user_closed || this.conn.closed
+    /// Connects a pooled, least-loaded gRPC client across multiple backend `targets`.
+    + static fn connect_pool(targets: Array[String], options: ?ClientOptions (null)) SELF !GrpcError {
+        if targets.length == 0 : throw err(.invalid_argument, "Empty gRPC target list")
+        let opts = options ?? ClientOptions {}
+        let per_target: uint = opts.pool_size > 1 ? opts.pool_size : 1
+        let pool = Array[PoolEntry].new(targets.length * per_target)
+        each targets as target {
+            let host, port, use_tls = parse_grpc_target(target, opts.tls) ! {
+                each pool as e : e.conn.close()
+                throw E
+            }
+            let default_auth = format_authority(host, port)
+            let authority = opts.authority ?? default_auth
+            let i: uint = 0
+            while i < per_target {
+                let c = ClientH2Conn.dial(host, port, use_tls, authority, opts) ! {
+                    each pool as e : e.conn.close()
+                    throw E
+                }
+                pool.append(PoolEntry {
+                    conn: c
+                    host: host
+                    port: port
+                    use_tls: use_tls
+                    authority: authority
+                })
+                i++
+            }
+        }
+        let head = pool.get(0) ! throw err(.internal, "Failed to initialize connection pool")
+        return SELF {
+            conn: head.conn
+            pool: pool.length > 1 ? pool : Array[PoolEntry].new()
+            host: head.host
+            port: head.port
+            use_tls: head.use_tls
+            authority_value: head.authority
+            opts: opts
+        }
     }
 
-    /// True if the underlying HTTP/2 connection is open and accepting new RPC streams.
+    /// Number of HTTP/2 connections managed by this client (`1` for a single connection).
+    + get pool_size: uint {
+        return this.pool.length > 1 ? this.pool.length : 1
+    }
+
+    /// True if the client or all of its underlying HTTP/2 connections are closed.
+    + get is_closed: bool {
+        if this.user_closed : return true
+        if this.pool.length <= 1 : return this.conn.closed
+        each this.pool as entry {
+            if !entry.conn.closed : return false
+        }
+        return true
+    }
+
+    /// True if at least one underlying HTTP/2 connection is open and accepting new RPC streams.
     + get is_ready: bool {
-        return !this.user_closed && !this.conn.closed && !this.conn.goaway
+        if this.user_closed : return false
+        if this.pool.length <= 1 : return !this.conn.closed && !this.conn.goaway
+        each this.pool as entry {
+            if !entry.conn.closed && !entry.conn.goaway : return true
+        }
+        return false
     }
 
     /// Adds a client-side unary interceptor (first added runs outermost).
@@ -1334,44 +1477,141 @@ class ClientH2Conn {
         return conn.ping(timeout_ms) !>
     }
 
-    /// Opens a fresh HTTP/2 connection to the configured target and switches subsequent
-    /// RPCs to it. In-flight streams on a draining prior connection continue until done.
+    /// Opens fresh HTTP/2 connection(s) to the configured target(s) and switches subsequent
+    /// RPCs to them. In-flight streams on draining prior connections continue until done.
     + fn reconnect() !GrpcError {
-        let old = this.conn
-        let fresh = ClientH2Conn.dial(this.host, this.port, this.use_tls, this.authority_value, this.opts) !>
-        this.conn = fresh
-        this.user_closed = false
-        if !old.closed && old.streams.length == 0 {
-            old.close()
+        if this.pool.length <= 1 {
+            let old = this.conn
+            let fresh = ClientH2Conn.dial(this.host, this.port, this.use_tls, this.authority_value, this.opts) !>
+            this.conn = fresh
+            this.user_closed = false
+            if !old.closed && old.streams.length == 0 {
+                old.close()
+            }
+            return
         }
+        let ok_count: uint = 0
+        let last_err: ?GrpcError = null
+        each this.pool as entry {
+            let fresh = ClientH2Conn.dial(entry.host, entry.port, entry.use_tls, entry.authority, this.opts) ! {
+                last_err = E
+                continue
+            }
+            let old = entry.conn
+            entry.conn = fresh
+            ok_count++
+            if !old.closed && old.streams.length == 0 : old.close()
+        }
+        if ok_count == 0 {
+            throw last_err ?? err(.unavailable, "Failed to reconnect gRPC pool")
+        }
+        let head = this.pool.get(0) ! return
+        this.conn = head.conn
+        this.user_closed = false
     }
 
     /// Gracefully shuts down the client: sends HTTP/2 `GOAWAY(NO_ERROR)`, waits up to
-    /// `timeout_ms` for active streams to complete, and closes the connection.
+    /// `timeout_ms` for active streams to complete, and closes all connections.
     + fn shutdown(timeout_ms: uint (5_000)) {
         this.user_closed = true
-        this.conn.shutdown(timeout_ms)
+        if this.pool.length <= 1 {
+            this.conn.shutdown(timeout_ms)
+            return
+        }
+        each this.pool as entry {
+            let c = entry.conn
+            if !c.closed {
+                c.goaway = true
+                c.lock_write()
+                c.write_buf.clear()
+                h2_encode_goaway(c.write_buf, 0, H2_ERR_NO_ERROR)
+                c.write_raw_locked(c.write_buf.view()) ! {}
+                c.unlock_write()
+            }
+        }
+        let deadline = time.mono_ms() + timeout_ms
+        while time.mono_ms() < deadline {
+            let active = false
+            each this.pool as entry {
+                if !entry.conn.closed && entry.conn.streams.length > 0 {
+                    active = true
+                    break
+                }
+            }
+            if !active : break
+            time.sleep_ms(5)
+        }
+        each this.pool as entry : entry.conn.close()
     }
 
-    /// Closes the underlying HTTP/2 connection immediately and fails any in-flight streams.
+    /// Closes all underlying HTTP/2 connections immediately and fails any in-flight streams.
     + fn close() {
         this.user_closed = true
-        this.conn.close()
+        if this.pool.length <= 1 {
+            this.conn.close()
+            return
+        }
+        each this.pool as entry : entry.conn.close()
     }
 
     fn active_conn() ClientH2Conn !GrpcError {
         if this.user_closed : throw err(.unavailable, "gRPC client is closed")
-        if !this.conn.closed && !this.conn.goaway : return this.conn
-        if !this.opts.auto_reconnect {
-            throw err(.unavailable, "gRPC connection is closed")
+        if this.pool.length <= 1 {
+            if !this.conn.closed && !this.conn.goaway : return this.conn
+            if !this.opts.auto_reconnect {
+                throw err(.unavailable, "gRPC connection is closed")
+            }
+            this.reconnect() !>
+            return this.conn
         }
-        this.reconnect() !>
-        return this.conn
+        let n = this.pool.length
+        let start = this.rr_index % n
+        this.rr_index++
+        let best: ?ClientH2Conn = null
+        let best_load: uint = uint.$max
+        let i: uint = 0
+        while i < n {
+            let entry = this.pool.get((start + i) % n) ! break
+            let c = entry.conn
+            if !c.closed && !c.goaway {
+                let load = c.streams.length
+                if load == 0 : return c
+                if load < best_load {
+                    best_load = load
+                    best = c
+                }
+            }
+            i++
+        }
+        if isset(best) : return best
+        if !this.opts.auto_reconnect {
+            throw err(.unavailable, "All pooled gRPC connections are closed")
+        }
+        let last_err: ?GrpcError = null
+        let j: uint = 0
+        while j < n {
+            let entry = this.pool.get((start + j) % n) ! break
+            let fresh = ClientH2Conn.dial(entry.host, entry.port, entry.use_tls, entry.authority, this.opts) ! {
+                last_err = E
+                j++
+                continue
+            }
+            let old = entry.conn
+            entry.conn = fresh
+            if !old.closed && old.streams.length == 0 : old.close()
+            return fresh
+        }
+        throw last_err ?? err(.unavailable, "Failed to reconnect gRPC pool")
     }
 
-    fn invoke_unary_raw(method: String, request: local &[u8], options: ?CallOptions) UnaryResponse !GrpcError {
+    fn effective_retry_policy(options: ?CallOptions) ?RetryPolicy {
+        if isset(options) && isset(options.retry_policy) : return options.retry_policy
+        return this.opts.retry_policy
+    }
+
+    fn invoke_unary_once(method: String, request: local &[u8], options: ?CallOptions, prev_attempts: uint, override_timeout_ms: uint) UnaryResponse !GrpcError {
         let conn = this.active_conn() !>
-        let stream = conn.open_stream_with_request(method, request, options) !>
+        let stream = conn.open_stream_with_request(method, request, options, prev_attempts, override_timeout_ms) !>
         let body = (stream.recv() !>) ?? throw err(.internal, "Server closed stream without sending a response message")
         if !stream.remote_eof || stream.decoder.has_partial() {
             let extra = stream.recv() !>
@@ -1384,6 +1624,57 @@ class ClientH2Conn {
             body: body
             headers: stream.resp_headers
             trailers: stream.resp_trailers
+        }
+    }
+
+    fn wait_retry_backoff(delay_ms: uint, overall_deadline_ms: uint, cancel_tok: ?sync.CancelToken) !GrpcError {
+        if isset(cancel_tok) && cancel_tok.is_cancelled() {
+            throw err(.cancelled, "RPC cancelled")
+        }
+        let sleep_ms = delay_ms
+        if overall_deadline_ms > 0 {
+            let now = time.mono_ms()
+            if now >= overall_deadline_ms : throw err(.deadline_exceeded, "RPC deadline exceeded")
+            let rem = overall_deadline_ms - now
+            if sleep_ms >= rem : throw err(.deadline_exceeded, "RPC deadline exceeded")
+        }
+        if sleep_ms == 0 : return
+        if isset(cancel_tok) {
+            if cancel_tok.wait(sleep_ms) : throw err(.cancelled, "RPC cancelled")
+            return
+        }
+        time.sleep_ms(sleep_ms)
+    }
+
+    fn invoke_unary_raw(method: String, request: local &[u8], options: ?CallOptions) UnaryResponse !GrpcError {
+        let policy = this.effective_retry_policy(options)
+        if !isset(policy) || policy.max_attempts <= 1 {
+            return this.invoke_unary_once(method, request, options, 0, 0) !>
+        }
+        let total_timeout = (isset(options) && options.timeout_ms > 0) ? options.timeout_ms : this.opts.default_timeout_ms
+        let overall_deadline: uint = total_timeout > 0 ? time.mono_ms() + total_timeout : 0
+        let cancel_tok = isset(options) ? options.cancel : null
+        let attempt: uint = 0
+        while true {
+            if isset(cancel_tok) && cancel_tok.is_cancelled() {
+                throw err(.cancelled, "RPC cancelled")
+            }
+            let rem_timeout: uint = 0
+            if overall_deadline > 0 {
+                let now = time.mono_ms()
+                if now >= overall_deadline : throw err(.deadline_exceeded, "RPC deadline exceeded")
+                rem_timeout = overall_deadline - now
+            }
+            let resp = this.invoke_unary_once(method, request, options, attempt, rem_timeout) ! {
+                if attempt + 1 >= policy.max_attempts || !policy.is_retryable(E.code) {
+                    throw E
+                }
+                let delay = policy.backoff_ms(attempt)
+                this.wait_retry_backoff(delay, overall_deadline, cancel_tok) !>
+                attempt++
+                continue
+            }
+            return resp
         }
     }
 
@@ -1425,16 +1716,9 @@ class ClientH2Conn {
         return chain(method, request, options) !>
     }
 
-    /// Executes a unary RPC, writing the decoded response message directly into `out` and
-    /// returning `(headers, trailers)`.
-    + fn unary_into(method: String, request: local &[u8], out: ByteBuffer, options: ?CallOptions (null)) (Metadata, Metadata) !GrpcError {
-        if this.unary_interceptors.length > 0 {
-            let resp = this.unary(method, request, options) !>
-            if resp.body.bytes > 0 : out.write(resp.body)
-            return (resp.headers, resp.trailers)
-        }
+    fn invoke_unary_into_once(method: String, request: local &[u8], out: ByteBuffer, options: ?CallOptions, prev_attempts: uint, override_timeout_ms: uint) (Metadata, Metadata) !GrpcError {
         let conn = this.active_conn() !>
-        let stream = conn.open_stream_with_request(method, request, options) !>
+        let stream = conn.open_stream_with_request(method, request, options, prev_attempts, override_timeout_ms) !>
         let got = stream.recv_into(out) !>
         if !got {
             throw err(.internal, "Server closed stream without sending a response message")
@@ -1450,6 +1734,48 @@ class ClientH2Conn {
         return (stream.resp_headers, stream.resp_trailers)
     }
 
+    /// Executes a unary RPC, writing the decoded response message directly into `out` and
+    /// returning `(headers, trailers)`.
+    + fn unary_into(method: String, request: local &[u8], out: ByteBuffer, options: ?CallOptions (null)) (Metadata, Metadata) !GrpcError {
+        if this.unary_interceptors.length > 0 {
+            let resp = this.unary(method, request, options) !>
+            if resp.body.bytes > 0 : out.write(resp.body)
+            return (resp.headers, resp.trailers)
+        }
+        let policy = this.effective_retry_policy(options)
+        if !isset(policy) || policy.max_attempts <= 1 {
+            return this.invoke_unary_into_once(method, request, out, options, 0, 0) !>
+        }
+        let start_len = out.length
+        let total_timeout = (isset(options) && options.timeout_ms > 0) ? options.timeout_ms : this.opts.default_timeout_ms
+        let overall_deadline: uint = total_timeout > 0 ? time.mono_ms() + total_timeout : 0
+        let cancel_tok = isset(options) ? options.cancel : null
+        let attempt: uint = 0
+        while true {
+            if isset(cancel_tok) && cancel_tok.is_cancelled() {
+                throw err(.cancelled, "RPC cancelled")
+            }
+            let rem_timeout: uint = 0
+            if overall_deadline > 0 {
+                let now = time.mono_ms()
+                if now >= overall_deadline : throw err(.deadline_exceeded, "RPC deadline exceeded")
+                rem_timeout = overall_deadline - now
+            }
+            out.truncate(start_len)
+            let res = this.invoke_unary_into_once(method, request, out, options, attempt, rem_timeout) ! {
+                out.truncate(start_len)
+                if attempt + 1 >= policy.max_attempts || !policy.is_retryable(E.code) {
+                    throw E
+                }
+                let delay = policy.backoff_ms(attempt)
+                this.wait_retry_backoff(delay, overall_deadline, cancel_tok) !>
+                attempt++
+                continue
+            }
+            return res
+        }
+    }
+
     /// Opens a server-streaming RPC, immediately sends `request`, and half-closes the send side.
     + fn server_stream(method: String, request: local &[u8], options: ?CallOptions (null)) ClientStream !GrpcError {
         if this.stream_interceptors.length == 0 {
@@ -1458,7 +1784,8 @@ class ClientH2Conn {
         }
         let comp = isset(options) ? options.compression : this.opts.compression
         let max_send = (isset(options) && options.max_send_size > 0) ? options.max_send_size : this.opts.max_send_message_size
-        let frame_buf = ByteBuffer.new(comp == .identity ? (5 + request.length) : 64)
+        let frame_buf = take_grpc_resp_buf()
+        defer give_grpc_resp_buf(frame_buf)
         encode_frame_into(request, frame_buf, comp, max_send) !>
         let chain = this.build_stream_chain()
         let stream = chain(method, options) !>
@@ -1500,6 +1827,56 @@ class ClientH2Conn {
     /// Decode each received message with `decode_health_check_response`.
     + fn health_watch(service: String (""), options: ?CallOptions (null)) ClientStream !GrpcError {
         return this.server_stream("/grpc.health.v1.Health/Watch", encode_health_check_request(service), options) !>
+    }
+
+    fn reflection_call(req_bytes: String, options: ?CallOptions) String !GrpcError {
+        let st = this.bidi_stream("/grpc.reflection.v1.ServerReflection/ServerReflectionInfo", options) !>
+        st.send(req_bytes) ! {
+            st.cancel()
+            throw E
+        }
+        st.close_send() ! {
+            st.cancel()
+            throw E
+        }
+        let resp_opt = st.recv() ! {
+            if E.code == .unimplemented {
+                let st2 = this.bidi_stream("/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo", options) !>
+                st2.send(req_bytes) ! {
+                    st2.cancel()
+                    throw E
+                }
+                st2.close_send() ! {
+                    st2.cancel()
+                    throw E
+                }
+                let r2 = (st2.recv() !>) ?? throw err(.internal, "Reflection server closed stream without response")
+                let _ = st2.recv() ! null
+                return r2
+            }
+            throw E
+        }
+        let resp = resp_opt ?? throw err(.internal, "Reflection server closed stream without response")
+        let _ = st.recv() ! null
+        return resp
+    }
+
+    /// Queries gRPC Server Reflection (`v1`, falling back to `v1alpha`) for all advertised services.
+    + fn list_services(options: ?CallOptions (null)) Array[String] !GrpcError {
+        let raw = this.reflection_call(encode_reflection_list_services_request(), options) !>
+        return decode_reflection_list_services_response(raw) !>
+    }
+
+    /// Queries gRPC Server Reflection for raw `FileDescriptorProto` bytes containing `symbol`.
+    + fn file_descriptor_by_symbol(symbol: String, options: ?CallOptions (null)) Array[String] !GrpcError {
+        let raw = this.reflection_call(encode_reflection_file_by_symbol_request(symbol), options) !>
+        return decode_reflection_file_descriptors_response(raw) !>
+    }
+
+    /// Queries gRPC Server Reflection for raw `FileDescriptorProto` bytes for `filename`.
+    + fn file_descriptor_by_filename(filename: String, options: ?CallOptions (null)) Array[String] !GrpcError {
+        let raw = this.reflection_call(encode_reflection_file_by_filename_request(filename), options) !>
+        return decode_reflection_file_descriptors_response(raw) !>
     }
 
     /// Generic unary RPC helper for any `valk-protobuf` message types `Req` and `Res`.

@@ -1,0 +1,105 @@
+use valk.crypto
+
+// gRPC-Web wire framing helpers (`application/grpc-web` and `application/grpc-web-text`).
+
+value GRPC_WEB_TRAILER_FLAG (0x80)
+
+/// Returns true if `content_type` is a valid gRPC-Web content-type (`application/grpc-web`,
+/// `application/grpc-web+...`, `application/grpc-web;...`, `application/grpc-web-text`, etc.).
++ fn is_valid_grpc_web_content_type(content_type: local &[u8]) bool {
+    let prefix = "application/grpc-web"
+    if content_type.length < prefix.bytes : return false
+    if !content_type.view(0, prefix.bytes).equals_ignore_ascii_case(prefix) : return false
+    if content_type.length == prefix.bytes : return true
+    let next = content_type[prefix.bytes]
+    if next == '+' || next == ';' : return true
+    let text_prefix = "application/grpc-web-text"
+    if content_type.length < text_prefix.bytes : return false
+    if !content_type.view(0, text_prefix.bytes).equals_ignore_ascii_case(text_prefix) : return false
+    if content_type.length == text_prefix.bytes : return true
+    let tnext = content_type[text_prefix.bytes]
+    return tnext == '+' || tnext == ';'
+}
+
+/// Returns true if `content_type` is a base64 text-mode gRPC-Web content-type (`application/grpc-web-text*`).
++ fn is_grpc_web_text_content_type(content_type: local &[u8]) bool {
+    let text_prefix = "application/grpc-web-text"
+    if content_type.length < text_prefix.bytes : return false
+    if !content_type.view(0, text_prefix.bytes).equals_ignore_ascii_case(text_prefix) : return false
+    if content_type.length == text_prefix.bytes : return true
+    let next = content_type[text_prefix.bytes]
+    return next == '+' || next == ';'
+}
+
+/// Encodes `trailers` as a gRPC-Web trailer frame (`flag = 0x80`) written directly into `out`,
+/// returning the number of bytes written.
++ fn encode_grpc_web_trailers_into(trailers: Metadata, out: ByteBuffer) uint {
+    let start = out.length
+    out.reserve(5 + 32)
+    out.write_byte(GRPC_WEB_TRAILER_FLAG)
+    out.write_u32_be(0)
+    each trailers as val, key {
+        out.write(key)
+        out.write(":")
+        out.write(val)
+        out.write("\r\n")
+    }
+    let body_len = out.length - start - 5
+    u32.write_big_endian(body_len.to(u32), out.view(start + 1, 4))
+    return 5 + body_len
+}
+
+/// Encodes `trailers` as a gRPC-Web trailer frame (`flag = 0x80`).
++ fn encode_grpc_web_trailers(trailers: Metadata) String {
+    let out = ByteBuffer.new(64)
+    encode_grpc_web_trailers_into(trailers, out)
+    return out.into_string()
+}
+
+/// Decodes a gRPC-Web trailer frame (`flag = 0x80`) from `data`.
+///
+/// Returns `(trailers, bytes_consumed)` or `null` if `data` does not yet contain the full frame.
++ fn decode_grpc_web_trailers(data: local &[u8]) ?(Metadata, uint) !GrpcError {
+    if data.length < 5 : return null
+    let flag = data[0]
+    if flag != GRPC_WEB_TRAILER_FLAG {
+        throw err(.internal, "Invalid gRPC-Web trailer frame flag: %{flag}")
+    }
+    let tlen = u32.read_big_endian(data.view(1, 4)).to(uint)
+    if data.length - 5 < tlen : return null
+
+    let md = Metadata.new()
+    let raw = data.view(5, tlen)
+    let pos: uint = 0
+    while pos < raw.length {
+        let line_start = pos
+        while pos < raw.length && raw[pos] != '\n' : pos++
+        let line_end = pos
+        if line_end > line_start && raw[line_end - 1] == '\r' : line_end--
+        if pos < raw.length : pos++
+        if line_end <= line_start : continue
+        let colon = line_start
+        while colon < line_end && raw[colon] != ':' : colon++
+        if colon == line_start || colon >= line_end : continue
+        let k_end = colon
+        while k_end > line_start && (raw[k_end - 1] == ' ' || raw[k_end - 1] == '\t') : k_end--
+        let v_start = colon + 1
+        while v_start < line_end && (raw[v_start] == ' ' || raw[v_start] == '\t') : v_start++
+        let v_end = line_end
+        while v_end > v_start && (raw[v_end - 1] == ' ' || raw[v_end - 1] == '\t') : v_end--
+        let key = raw.view(line_start, k_end - line_start).to_ascii_lower_string()
+        let val = raw.view(v_start, v_end - v_start).to_string()
+        md.append(key, val)
+    }
+    return (md, 5 + tlen)
+}
+
+fn grpc_web_encode_reply(reply: local &UnaryReply, is_text: bool) (String, String) {
+    let out = ByteBuffer.new(reply.body.bytes + 64)
+    if reply.body.bytes > 0 : out.write(reply.body)
+    encode_grpc_web_trailers_into(reply.trailers(), out)
+    if is_text {
+        return (crypto.base64_encode(out.view()), "application/grpc-web-text+proto")
+    }
+    return (out.into_string(), "application/grpc-web+proto")
+}

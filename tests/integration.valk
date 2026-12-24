@@ -686,3 +686,350 @@ test "End-to-end mutual TLS (mTLS) with client certificate verification" {
     }
     assert(rejected)
 }
+
+test "Deflate and zstd compression negotiation over HTTP/2 (unary, unary_into, streaming, and disabled encoding)" {
+    let srv = grpc.GrpcServer.new("127.0.0.1", 0)
+    srv.register_unary("/test.Comp/Echo", fn(ctx: grpc.CallContext, req: String) String !grpc.GrpcError {
+        let mode = ctx.metadata.get("x-resp-comp") ?? ""
+        if mode == "deflate" {
+            assert(ctx.client_accepts_compression(.deflate))
+            ctx.compression = .deflate
+        } else if mode == "zstd" {
+            assert(ctx.client_accepts_compression(.zstd))
+            ctx.compression = .zstd
+        }
+        return "comp:" + req
+    })
+    srv.register_unary_into("/test.Comp/Fast", fn(ctx: grpc.CallContext, req: &[u8], out: ByteBuffer) void !grpc.GrpcError {
+        ctx.compression = .zstd
+        out.write("z:")
+        out.write(req)
+    })
+    srv.register_bidi_stream("/test.Comp/Stream", fn(stream: grpc.ServerStream) void !grpc.GrpcError {
+        stream.ctx.compression = .deflate
+        while true {
+            let msg = (stream.recv() !>) ?? break
+            stream.send("s:" + msg) !>
+        }
+    })
+    let port = srv.bind() ! { assert(false) return }
+    co srv.start()
+    defer srv.shutdown(1000)
+
+    let client = grpc.GrpcClient.connect("127.0.0.1:%{port}") ! { assert(false) return }
+    defer client.close()
+
+    let payload = "repeated compression text ".repeat(30)
+
+    // 1. Deflate request + deflate response
+    let d_opts = grpc.CallOptions { compression: .deflate }
+    d_opts.set_header("x-resp-comp", "deflate")
+    let dr = client.unary("/test.Comp/Echo", payload, d_opts) ! { assert(false) return }
+    assert(dr.body == "comp:" + payload)
+
+    // 2. Zstd request + zstd response
+    let z_opts = grpc.CallOptions { compression: .zstd }
+    z_opts.set_header("x-resp-comp", "zstd")
+    let zr = client.unary("/test.Comp/Echo", payload, z_opts) ! { assert(false) return }
+    assert(zr.body == "comp:" + payload)
+
+    // 3. Fast unary_into with zstd both directions
+    let out = ByteBuffer.new(64)
+    let _, _ = client.unary_into("/test.Comp/Fast", payload, out, grpc.CallOptions { compression: .zstd }) ! { assert(false) return }
+    assert(out.view().equals("z:" + payload))
+
+    // 4. Bidi streaming with zstd client -> deflate server
+    let bs = client.bidi_stream("/test.Comp/Stream", grpc.CallOptions { compression: .zstd }) ! { assert(false) return }
+    bs.send(payload) ! { assert(false) return }
+    let sm = (bs.recv() ! { assert(false) return }) ?? ""
+    assert(sm == "s:" + payload)
+    bs.close_send() ! { assert(false) return }
+    assert(!isset(bs.recv() ! { assert(false) return }))
+
+    // 5. Disabling zstd on server rejects zstd requests with UNIMPLEMENTED
+    srv.enable_zstd = false
+    let z_rejected = false
+    client.unary("/test.Comp/Echo", "hi", grpc.CallOptions { compression: .zstd }) ! {
+        z_rejected = E.code == .unimplemented
+    }
+    assert(z_rejected)
+}
+
+class TestFlag {
+    hit: bool (false)
+}
+
+class RetryProbe {
+    attempts: uint (0)
+    last_prev_hdr: String ("")
+}
+
+test "Cooperative CancelToken cancellation, RST_STREAM propagation, and deadline propagation" {
+    let server_saw_cancel = sync.Waker.new() ! { assert(false) return }
+    let srv_flag = TestFlag {}
+
+    let srv = grpc.GrpcServer.new("127.0.0.1", 0)
+    srv.register_unary("/test.Cancel/Wait", fn(ctx: grpc.CallContext, req: String) String !grpc.GrpcError {
+        let _ = req
+        if ctx.cancel_token.wait(3000) {
+            srv_flag.hit = true
+            server_saw_cancel.wake()
+            throw grpc.err(.cancelled, "cancelled on server")
+        }
+        return "done"
+    })
+    srv.register_unary("/test.Cancel/RichErr", fn(ctx: grpc.CallContext, req: String) String !grpc.GrpcError {
+        let _ = ctx
+        let _ = req
+        throw grpc.err(.invalid_argument, "bad field").with_rich_details(Array[grpc.StatusDetail]{
+            .{ type_url: "type.googleapis.com/demo.FieldErr", value: "email" }
+        })
+    })
+    let port = srv.bind() ! { assert(false) return }
+    co srv.start()
+    defer srv.shutdown(1000)
+
+    let client = grpc.GrpcClient.connect("127.0.0.1:%{port}") ! { assert(false) return }
+    defer client.close()
+
+    // 1. Pre-cancelled token fails immediately with CANCELLED
+    let pre = sync.CancelToken.new() ! { assert(false) return }
+    pre.cancel()
+    let pre_ok = false
+    client.unary("/test.Cancel/Wait", "x", grpc.CallOptions { cancel: pre }) ! {
+        pre_ok = E.code == .cancelled
+    }
+    assert(pre_ok)
+
+    // 2. Mid-flight CancelToken cancellation sends RST_STREAM(CANCEL) and cancels server ctx.cancel_token
+    let tok = sync.CancelToken.new() ! { assert(false) return }
+    co fn() {
+        time.sleep_ms(40)
+        tok.cancel()
+    }()
+    let mid_ok = false
+    client.unary("/test.Cancel/Wait", "x", grpc.CallOptions { cancel: tok }) ! {
+        mid_ok = E.code == .cancelled
+    }
+    assert(mid_ok)
+    assert(server_saw_cancel.wait(1000))
+    assert(srv_flag.hit)
+
+    // 3. CallContext.propagate_options propagates remaining deadline & child CancelToken
+    let parent_ctx = grpc.CallContext { deadline_ms: time.mono_ms() + 500 }
+    let child_opts = parent_ctx.propagate_options()
+    assert(child_opts.timeout_ms > 0 && child_opts.timeout_ms <= 500)
+    let child_tok = child_opts.cancel ?? { assert(false) return }
+    assert(!child_tok.is_cancelled())
+    parent_ctx.cancel_token.cancel()
+    assert(child_tok.is_cancelled())
+
+    // 4. RichStatus round-trip over HTTP/2
+    let rich_ok = false
+    client.unary("/test.Cancel/RichErr", "x") ! {
+        let dets = E.rich_details() ! Array[grpc.StatusDetail]{}
+        rich_ok = E.code == .invalid_argument
+            && dets.length == 1
+            && (dets.get(0) ! grpc.StatusDetail {}).value == "email"
+    }
+    assert(rich_ok)
+}
+
+test "Unary retries with exponential backoff, grpc-previous-rpc-attempts, unary_into, and cancel abort" {
+    let probe = RetryProbe {}
+    let srv = grpc.GrpcServer.new("127.0.0.1", 0)
+    srv.register_unary("/test.Retry/Flaky", fn(ctx: grpc.CallContext, req: String) String !grpc.GrpcError {
+        probe.attempts++
+        probe.last_prev_hdr = ctx.metadata.get("grpc-previous-rpc-attempts") ?? ""
+        if req == "nonretry" : throw grpc.err(.invalid_argument, "bad arg")
+        if req == "always_fail" : throw grpc.err(.unavailable, "still down")
+        if probe.attempts < 3 : throw grpc.err(.unavailable, "transient #%{probe.attempts}")
+        return "ok-after-%{probe.attempts}"
+    })
+    let port = srv.bind() ! { assert(false) return }
+    co srv.start()
+    defer srv.shutdown(1000)
+
+    let policy = grpc.RetryPolicy {
+        max_attempts: 4
+        initial_backoff_ms: 15
+        max_backoff_ms: 60
+        backoff_multiplier: 2.0
+        jitter: 0.1
+    }
+    let client = grpc.GrpcClient.connect("127.0.0.1:%{port}", grpc.ClientOptions {
+        retry_policy: policy
+    }) ! { assert(false) return }
+    defer client.close()
+
+    // 1. Retries transient UNAVAILABLE and succeeds on attempt 3
+    let r = client.unary("/test.Retry/Flaky", "go") ! { assert(false) return }
+    assert(r.body == "ok-after-3")
+    assert(probe.attempts == 3)
+    assert(probe.last_prev_hdr == "2")
+
+    // 2. Non-retryable status is NOT retried
+    probe.attempts = 0
+    let nonretry_ok = false
+    client.unary("/test.Retry/Flaky", "nonretry") ! {
+        nonretry_ok = E.code == .invalid_argument
+    }
+    assert(nonretry_ok && probe.attempts == 1)
+
+    // 3. unary_into retries cleanly and preserves prior output buffer contents
+    probe.attempts = 0
+    let out = ByteBuffer.new(32)
+    out.write("prefix:")
+    let _, _ = client.unary_into("/test.Retry/Flaky", "go", out) ! { assert(false) return }
+    assert(out.view().equals("prefix:ok-after-3"))
+    assert(probe.attempts == 3)
+
+    // 4. CancelToken aborts retry backoff immediately
+    let slow_policy = grpc.RetryPolicy {
+        max_attempts: 5
+        initial_backoff_ms: 2000
+        max_backoff_ms: 2000
+        jitter: 0.0
+    }
+    let tok = sync.CancelToken.new() ! { assert(false) return }
+    co fn() {
+        time.sleep_ms(30)
+        tok.cancel()
+    }()
+    let cancel_retry = false
+    let t0 = time.mono_ms()
+    client.unary("/test.Retry/Flaky", "always_fail", grpc.CallOptions {
+        cancel: tok
+        retry_policy: slow_policy
+    }) ! {
+        cancel_retry = E.code == .cancelled
+    }
+    assert(cancel_retry && (time.mono_ms() - t0) < 1000)
+
+    // 5. Overall timeout stops retries with DEADLINE_EXCEEDED
+    let dl_ok = false
+    client.unary("/test.Retry/Flaky", "always_fail", grpc.CallOptions {
+        timeout_ms: 50
+        retry_policy: slow_policy
+    }) ! {
+        dl_ok = E.code == .deadline_exceeded
+    }
+    assert(dl_ok)
+}
+
+test "Connection pool (pool_size > 1) and multi-target failover (connect_pool)" {
+    let s1 = grpc.GrpcServer.new("127.0.0.1", 0)
+    s1.register_unary("/test.Pool/Who", fn(ctx: grpc.CallContext, req: String) String !grpc.GrpcError {
+        let _ = ctx
+        return "s1:" + req
+    })
+    let p1 = s1.bind() ! { assert(false) return }
+    co s1.start()
+
+    let s2 = grpc.GrpcServer.new("127.0.0.1", 0)
+    s2.register_unary("/test.Pool/Who", fn(ctx: grpc.CallContext, req: String) String !grpc.GrpcError {
+        let _ = ctx
+        return "s2:" + req
+    })
+    let p2 = s2.bind() ! { assert(false) return }
+    co s2.start()
+    defer s2.shutdown(1000)
+
+    // 1. Multi-connection pool to single target
+    let pooled = grpc.GrpcClient.connect("127.0.0.1:%{p1}", grpc.ClientOptions { pool_size: 3 }) ! { assert(false) return }
+    assert(pooled.pool_size == 3 && pooled.is_ready && !pooled.is_closed)
+    let i: uint = 0
+    while i < 6 {
+        let r = pooled.unary("/test.Pool/Who", "m%{i}") ! { assert(false) return }
+        assert(r.body == "s1:m%{i}")
+        i++
+    }
+    pooled.shutdown(1000)
+    assert(pooled.is_closed && !pooled.is_ready)
+
+    // 2. Multi-target pool distributes across both servers and fails over when s1 shuts down
+    let targets = Array[String]{ "127.0.0.1:%{p1}", "127.0.0.1:%{p2}" }
+    let lb = grpc.GrpcClient.connect_pool(targets) ! { assert(false) return }
+    defer lb.close()
+    assert(lb.pool_size == 2)
+
+    let saw_s1 = false
+    let saw_s2 = false
+    let k: uint = 0
+    while k < 6 {
+        let r = lb.unary("/test.Pool/Who", "k%{k}") ! { assert(false) return }
+        if r.body.starts_with("s1:") : saw_s1 = true
+        if r.body.starts_with("s2:") : saw_s2 = true
+        k++
+    }
+    assert(saw_s1 && saw_s2)
+
+    // Shut down s1 -> lb fails over cleanly to s2!
+    s1.shutdown(1000)
+    time.sleep_ms(30)
+    assert(lb.is_ready)
+    let r_after = lb.unary("/test.Pool/Who", "failover") ! { assert(false) return }
+    assert(r_after.body == "s2:failover")
+}
+
+test "Built-in gRPC Server Reflection (v1 and v1alpha) list_services and file descriptors" {
+    let srv = grpc.GrpcServer.new("127.0.0.1", 0)
+    srv.register_unary("/demo.v1.Orders/Create", fn(ctx: grpc.CallContext, req: String) String !grpc.GrpcError {
+        let _ = ctx
+        return req
+    })
+    let _ = srv.register_health_service()
+    let refl = srv.register_reflection_service()
+
+    // Minimal valid FileDescriptorProto:
+    // field 1 name = "orders.proto", field 2 package = "demo.v1",
+    // field 6 service = { field 1 name = "Orders", field 2 method = { field 1 name = "Create" } }
+    let method_pb = "\x0a\x06Create"
+    let svc_buf = ByteBuffer.new(32)
+    svc_buf.write("\x0a\x06Orders\x12")
+    svc_buf.write_byte(method_pb.bytes.to(u8))
+    svc_buf.write(method_pb)
+    let fd_buf = ByteBuffer.new(64)
+    fd_buf.write("\x0a\x0corders.proto\x12\x07demo.v1\x32")
+    fd_buf.write_byte(svc_buf.length.to(u8))
+    fd_buf.write(svc_buf.view())
+    let fd_pb = fd_buf.into_string()
+    refl.add_file_descriptor(fd_pb)
+
+    let port = srv.bind() ! { assert(false) return }
+    co srv.start()
+    defer srv.shutdown(1000)
+
+    let client = grpc.GrpcClient.connect("127.0.0.1:%{port}") ! { assert(false) return }
+    defer client.close()
+
+    // 1. list_services via v1
+    let svcs = client.list_services() ! { assert(false) return }
+    assert(svcs.contains("demo.v1.Orders"))
+    assert(svcs.contains("grpc.health.v1.Health"))
+    assert(svcs.contains("grpc.reflection.v1.ServerReflection"))
+
+    // 2. file_descriptor_by_filename
+    let fds1 = client.file_descriptor_by_filename("orders.proto") ! { assert(false) return }
+    assert(fds1.length == 1 && (fds1.get(0) ! "") == fd_pb)
+
+    // 3. file_descriptor_by_symbol (both with and without leading dot, including method symbol)
+    let fds2 = client.file_descriptor_by_symbol("demo.v1.Orders") ! { assert(false) return }
+    assert(fds2.length == 1 && (fds2.get(0) ! "") == fd_pb)
+    let fds3 = client.file_descriptor_by_symbol(".demo.v1.Orders.Create") ! { assert(false) return }
+    assert(fds3.length == 1 && (fds3.get(0) ! "") == fd_pb)
+
+    // 4. Unknown symbol -> NOT_FOUND
+    let nf = false
+    client.file_descriptor_by_symbol("demo.v1.Missing") ! { nf = E.code == .not_found }
+    assert(nf)
+
+    // 5. Explicit v1alpha bidi stream works identically
+    let alpha = client.bidi_stream("/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo") ! { assert(false) return }
+    alpha.send(grpc.encode_reflection_list_services_request()) ! { assert(false) return }
+    let araw = (alpha.recv() ! { assert(false) return }) ?? ""
+    let asvcs = grpc.decode_reflection_list_services_response(araw) ! { assert(false) return }
+    assert(asvcs.contains("demo.v1.Orders"))
+    alpha.close_send() ! { assert(false) return }
+    assert(!isset(alpha.recv() ! { assert(false) return }))
+}

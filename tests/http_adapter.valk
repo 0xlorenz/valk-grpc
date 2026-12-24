@@ -1,4 +1,5 @@
 use grpc
+use valk.crypto
 use valk.http
 use valk.net
 use valk.time
@@ -165,7 +166,7 @@ test "GrpcServer.call_unary runs a unary call without an HTTP server" {
     let odd = grpc.UnaryCall { path: "/demo.Echo/Say", encoding: "br" }
     let refused = srv.call_unary(&odd)
     assert(refused.status == .unimplemented)
-    assert((refused.headers().get("grpc-accept-encoding") ?? "") == "identity,gzip")
+    assert((refused.headers().get("grpc-accept-encoding") ?? "") == "identity,gzip,deflate,zstd")
 }
 
 global fast_adapter_grpc: ?grpc.GrpcServer (null)
@@ -293,4 +294,108 @@ test "GrpcServer.handle_http_direct zero-copy fast path handles metadata, author
         unimpl_ok = E.code == .unimplemented
     }
     assert(unimpl_ok)
+}
+
+global grpc_web_srv: ?grpc.GrpcServer (null)
+
+fn make_grpc_web_srv() grpc.GrpcServer {
+    let srv = grpc.GrpcServer.new()
+    srv.enable_grpc_web = true
+    srv.register_unary("/web.Demo/Echo", fn(ctx: grpc.CallContext, req: String) String !grpc.GrpcError {
+        if req == "err" {
+            ctx.set_trailer("x-err-code", "E42")
+            throw grpc.err(.permission_denied, "no access")
+        }
+        let who = ctx.metadata.get("x-user") ?? "anon"
+        ctx.set_header("x-who", who)
+        ctx.set_trailer("x-tail", "ok-tail")
+        return "web:%{who}:%{req}"
+    })
+    return srv
+}
+
+fn grpc_web_http_handler(req: http.Request) http.Response {
+    let g = grpc_web_srv ?? {
+        let created = make_grpc_web_srv()
+        grpc_web_srv = created
+        <- created
+    }
+    return g.handle_http(req)
+}
+
+fn grpc_web_direct_handler(req: &http.RequestView, res: http.ResponseWriter) {
+    let g = grpc_web_srv ?? {
+        let created = make_grpc_web_srv()
+        grpc_web_srv = created
+        <- created
+    }
+    g.handle_http_direct(req, res)
+}
+
+fn verify_grpc_web_endpoint(port: u16) {
+    // 1. Binary application/grpc-web+proto
+    let req_frame = grpc.encode_frame("hello") !!
+    let h1 = http.Headers.new()
+    h1.set("content-type", "application/grpc-web+proto")
+    h1.set("x-user", "alice")
+    let r1 = http.post("http://127.0.0.1:%{port}/web.Demo/Echo", req_frame, http.Options { headers: h1 }) ! panic("grpc-web binary failed")
+    assert(r1.status == 200)
+    assert((r1.headers.get("content-type") ! "") == "application/grpc-web+proto")
+    assert((r1.headers.get("x-who") ! "") == "alice")
+    let msg1, used1 = (grpc.decode_frame(r1.body) !!) ?? panic("missing response frame")
+    assert(msg1 == "web:alice:hello")
+    let trl1, tused1 = (grpc.decode_grpc_web_trailers(r1.body.view(used1, r1.body.bytes - used1)) !!) ?? panic("missing trailers frame")
+    assert(used1 + tused1 == r1.body.bytes)
+    assert((trl1.get("grpc-status") ?? "") == "0")
+    assert((trl1.get("x-tail") ?? "") == "ok-tail")
+
+    // 2. Text (base64) application/grpc-web-text+proto
+    let h2 = http.Headers.new()
+    h2.set("content-type", "application/grpc-web-text+proto")
+    h2.set("x-user", "bob")
+    let b64_req = crypto.base64_encode(req_frame)
+    let r2 = http.post("http://127.0.0.1:%{port}/web.Demo/Echo", b64_req, http.Options { headers: h2 }) ! panic("grpc-web-text failed")
+    assert(r2.status == 200)
+    assert((r2.headers.get("content-type") ! "") == "application/grpc-web-text+proto")
+    let raw2 = crypto.base64_decode(r2.body) ! panic("invalid base64 response")
+    let msg2, used2 = (grpc.decode_frame(raw2) !!) ?? panic("missing text response frame")
+    assert(msg2 == "web:bob:hello")
+    let trl2, _ = (grpc.decode_grpc_web_trailers(raw2.view(used2, raw2.bytes - used2)) !!) ?? panic("missing text trailers")
+    assert((trl2.get("grpc-status") ?? "") == "0")
+
+    // 3. Error response returns trailers-only frame with grpc-status + grpc-message + custom trailer
+    let err_frame = grpc.encode_frame("err") !!
+    let h3 = http.Headers.new()
+    h3.set("content-type", "application/grpc-web")
+    let r3 = http.post("http://127.0.0.1:%{port}/web.Demo/Echo", err_frame, http.Options { headers: h3 }) ! panic("grpc-web err failed")
+    assert(r3.status == 200)
+    let trl3, _ = (grpc.decode_grpc_web_trailers(r3.body) !!) ?? panic("missing error trailers")
+    assert((trl3.get("grpc-status") ?? "") == "7")
+    assert((trl3.get("grpc-message") ?? "") == "no access")
+    assert((trl3.get("x-err-code") ?? "") == "E42")
+
+    // 4. Invalid base64 in grpc-web-text returns INVALID_ARGUMENT (3)
+    let h4 = http.Headers.new()
+    h4.set("content-type", "application/grpc-web-text")
+    let r4 = http.post("http://127.0.0.1:%{port}/web.Demo/Echo", "!!!bad-b64!!!", http.Options { headers: h4 }) ! panic("grpc-web bad b64 failed")
+    assert(r4.status == 200)
+    let raw4 = crypto.base64_decode(r4.body) ! panic("invalid error base64 response")
+    let trl4, _ = (grpc.decode_grpc_web_trailers(raw4) !!) ?? panic("missing bad-b64 trailers")
+    assert((trl4.get("grpc-status") ?? "") == "3")
+}
+
+test "gRPC-Web bridge via handle_http and handle_http_direct (binary and base64 text)" {
+    let port1 = alloc_free_port()
+    let srv1 = http.Server.new("127.0.0.1", port1, grpc_web_http_handler)
+    co srv1.start(1)
+    time.sleep_ms(60)
+    defer srv1.shutdown(2000)
+    verify_grpc_web_endpoint(port1)
+
+    let port2 = alloc_free_port()
+    let srv2 = http.Server.new("127.0.0.1", port2, grpc_web_direct_handler)
+    co srv2.start(1)
+    time.sleep_ms(60)
+    defer srv2.shutdown(2000)
+    verify_grpc_web_endpoint(port2)
 }

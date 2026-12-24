@@ -11,7 +11,7 @@ fn main() {
 
     srv.register_bidi_stream("/demo.Greeter/Chat", fn(stream: grpc.ServerStream) void !grpc.GrpcError {
         while true {
-            let msg = (stream.recv() !>) ?! break
+            let msg = (stream.recv() !>) ?? break
             stream.send("echo: %{msg}") !>
         }
     })

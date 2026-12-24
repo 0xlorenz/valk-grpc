@@ -1,8 +1,8 @@
 # valk-grpc
 
-Pure-[Valk](https://valk-lang.dev) gRPC server and client over HTTP/2 (`h2c` cleartext and TLS ALPN `h2`) with full streaming, metadata, trailers, deadlines, gzip compression, keepalive, health checking, and `valk-protobuf` integration.
+Pure-[Valk](https://valk-lang.dev) gRPC server and client over HTTP/2 (`h2c` cleartext and TLS ALPN `h2`) with full streaming, metadata, trailers, deadlines, `sync.CancelToken` cancellation, `gzip`/`deflate`/`zstd` compression, unary retries, connection pooling, keepalive, health checking, server reflection, gRPC-Web bridge, and `valk-protobuf` integration.
 
-Requires Valk 0.10.1 or newer. See [docs/api.md](docs/api.md) (or [docs/api-full.md](docs/api-full.md)) for the full API reference.
+Requires Valk 0.12.0 or newer. See [docs/api.md](docs/api.md) (or [docs/api-full.md](docs/api-full.md)) for the full API reference.
 
 ## Install
 
@@ -18,16 +18,18 @@ vman install github.com/0xlorenz/valk-grpc
 - **All 4 RPC modes**:
   - Unary, server-streaming, client-streaming, and full-duplex bidirectional streaming on both client and server.
 - **Simple & High-Performance Dual APIs**:
-  - Ergonomic `String`-based APIs (`unary`, `recv`, `register_unary`, `encode_frame`, `decode_frame`) alongside zero-copy / buffer-reusing APIs (`unary_into`, `recv_into`, `register_unary_into`, `encode_frame_into`, `decode_frame_view`, `decode_frame_into`, `FrameDecoder.next_into`, `percent_encode_into`, `percent_decode_into`).
-  - Coalesced single-write unary framing on both client and server, zero-copy HTTP/2 frame parsing, and no idle polling loops.
+  - Ergonomic `String`-based APIs (`unary`, `recv`, `register_unary`, `encode_frame`, `decode_frame`) alongside zero-copy / buffer-reusing APIs (`unary_into`, `recv_into`, `register_unary_into`, `encode_frame_in`, `encode_frame_into`, `decode_frame_view`, `decode_frame_into`, `FrameDecoder.next_into`, `format_timeout_ms_in`, `percent_encode_into`, `percent_decode_into`).
+  - Coalesced single-write unary framing on both client and server, pooled frame buffers, O(1) `Deque` HPACK tables/waiter queues, zero-copy HTTP/2 frame parsing, and no idle polling loops.
 - **Protocol conformance & safety**:
-  - Standard gRPC `StatusCode` (`0`–`16`), HTTP-to-gRPC status mapping, and tagged `GrpcError` union (`code`, `message`, binary `details`, and `to_string() $auto`).
-  - Length-prefixed message framing with optional `gzip` compression (`grpc-encoding` / `grpc-accept-encoding`) and configurable max message size enforcement (`RESOURCE_EXHAUSTED`).
-  - Request headers, response headers, response trailers, trailers-only error responses, binary `-bin` base64 metadata, header value control-byte validation, `grpc-message` percent-encoding/decoding, and `grpc-timeout` deadline propagation.
-- **Interceptors, Keepalive, Reconnect & Health**:
+  - Standard gRPC `StatusCode` (`0`–`16`), HTTP-to-gRPC status mapping, tagged `GrpcError` union (`code`, `message`, binary `details`, `to_string() $auto`), and `google.rpc.Status` rich error details (`RichStatus`, `StatusDetail`, `with_rich_details`, `rich_details`).
+  - Length-prefixed message framing with `identity`, `gzip`, `deflate`, and `zstd` compression negotiation (`grpc-encoding` / `grpc-accept-encoding`) and configurable max message size enforcement (`RESOURCE_EXHAUSTED`).
+  - Request headers, response headers, response trailers, trailers-only error responses, binary `-bin` base64 metadata, header value control-byte validation, `grpc-message` percent-encoding/decoding, `grpc-timeout` deadline propagation, and cooperative `sync.CancelToken` cancellation (`CallOptions.cancel`, `CallContext.cancel_token`, `CallContext.propagate_options`).
+- **Interceptors, Retries, Pooling, Keepalive, Health, Reflection & gRPC-Web**:
   - Composable server and client unary & streaming interceptors (`add_unary_interceptor`, `add_stream_interceptor`).
-  - Configurable HTTP/2 keepalive PINGs (`keepalive_time_ms`, `keepalive_timeout_ms`), explicit `client.ping()`, graceful server & client `shutdown()`, and `auto_reconnect` / `reconnect()` after `GOAWAY` or disconnects.
-  - Built-in `grpc.health.v1.Health` service (`Check` + `Watch`) with zero external dependencies, plus unknown-method fallback handler (`set_unknown_stream_handler`) and method introspection (`has_method`, `registered_methods`).
+  - Unary retries with exponential backoff, jitter, deadline awareness, `grpc-previous-rpc-attempts`, and cancellation support (`RetryPolicy`).
+  - Multi-connection pooling (`ClientOptions.pool_size`) and multi-target least-loaded failover (`GrpcClient.connect_pool`), HTTP/2 keepalive PINGs (`keepalive_time_ms`, `keepalive_timeout_ms`), explicit `client.ping()`, graceful server & client `shutdown()`, and `auto_reconnect` / `reconnect()`.
+  - Built-in `grpc.health.v1.Health` (`Check` + `Watch`) and gRPC Server Reflection (`grpc.reflection.v1` / `v1alpha`: `register_reflection_service`, `list_services`, `file_descriptor_by_symbol`, `file_descriptor_by_filename`) with zero external dependencies, plus unknown-method fallback handler (`set_unknown_stream_handler`) and method introspection (`has_method`, `registered_methods`).
+  - gRPC-Web framing & HTTP bridge (`application/grpc-web` binary and `application/grpc-web-text` base64 via `enable_grpc_web`, `handle_grpc_web`, `handle_grpc_web_direct`).
 - **Seamless `valk-protobuf` integration**:
   - Generic protobuf helpers (`call_unary[Req, Res]`, `call_unary_response[Req, Res]`, `TypedClientStream[Req, Res]`, `TypedServerStream[Req, Res]`) plus generated service interfaces, registrars, and client stubs via `valk-protoc --grpc`.
 
@@ -49,7 +51,7 @@ fn main() {
 
     srv.register_bidi_stream("/demo.Echo/Chat", fn(stream: grpc.ServerStream) void !grpc.GrpcError {
         while true {
-            let msg = (stream.recv() !>) ?! break
+            let msg = (stream.recv() !>) ?? break
             stream.send("reply: " + msg) !>
         }
     })
@@ -85,20 +87,25 @@ let headers, trailers = client.unary_into("/demo.Echo/Fast", "payload", out) ! p
 // Streams also expose `ServerStream.recv_into(out)` and `ClientStream.recv_into(out)`.
 ```
 
-### Interceptors, Keepalive, Reconnect & Health Checking
+### Interceptors, Retries, Pooling, Cancellation, Health & Reflection
 
 ```valk
 use grpc
+use valk.sync
 
-// Register standard grpc.health.v1.Health (Check + Watch)
+// Register standard grpc.health.v1.Health (Check + Watch) and Server Reflection (v1 & v1alpha)
 let health = srv.register_health_service()
 health.set_serving_status("demo.Echo", .serving)
+let reflection = srv.register_reflection_service()
 
-// Configure client keepalive, auto-reconnect, and auth interceptor
+// Configure client keepalive, auto-reconnect, retries, pooling, and auth interceptor
 let client = grpc.GrpcClient.connect("127.0.0.1:50051", grpc.ClientOptions {
     keepalive_time_ms: 30_000
     keepalive_timeout_ms: 10_000
     auto_reconnect: true
+    pool_size: 2
+    compression: .zstd
+    retry_policy: grpc.RetryPolicy { max_attempts: 3, initial_backoff_ms: 50, max_backoff_ms: 1_000 }
 }) ! panic(E.to_string())
 
 client.add_unary_interceptor(fn(method: String, req: local &[u8], opts: ?grpc.CallOptions, next: grpc.ClientUnaryInvoker) grpc.UnaryResponse !grpc.GrpcError {
@@ -108,7 +115,12 @@ client.add_unary_interceptor(fn(method: String, req: local &[u8], opts: ?grpc.Ca
 })
 
 let status = client.health_check("demo.Echo") ! panic(E.to_string())
+let services = client.list_services() ! panic(E.to_string())
 let rtt_ms = client.ping(2000) ! panic(E.to_string())
+
+// Cooperative cancellation with sync.CancelToken
+let tok = sync.CancelToken.new() ! panic("token")
+let resp = client.unary("/demo.Echo/Say", "hi", grpc.CallOptions { cancel: tok, timeout_ms: 2000 }) ! panic(E.to_string())
 ```
 
 ### With `valk-protobuf` Generated Stubs (`valk-protoc --grpc`)
@@ -168,9 +180,9 @@ let client = grpc.GrpcClient.connect("https://127.0.0.1:50051", grpc.ClientOptio
 
 ### Configuration & Tuning
 
-- **`GrpcServer` fields**: `max_recv_message_size`, `max_send_message_size`, `max_concurrent_streams`, `max_header_list_size`, `initial_window_size`, `initial_conn_window_size`, `max_frame_size`, `idle_timeout_ms`, `keepalive_time_ms`, `keepalive_timeout_ms`, `write_timeout_ms`, `enable_gzip`.
-- **`ClientOptions` fields**: `tls`, `verify_tls`, `ca_cert_path`, `client_cert_file`, `client_key_file`, `authority`, `connect_timeout_ms`, `default_timeout_ms`, `write_timeout_ms`, `max_recv_message_size`, `max_send_message_size`, `initial_window_size`, `initial_conn_window_size`, `max_frame_size`, `max_header_list_size`, `keepalive_time_ms`, `keepalive_timeout_ms`, `auto_reconnect`, `compression`, `user_agent`.
-- **`CallOptions` fields**: `metadata`, `timeout_ms`, `compression`, `max_recv_size`, `max_send_size` (with helpers `set_header`, `append_header`, `set_bin_header`, `append_bin_header`).
+- **`GrpcServer` fields**: `max_recv_message_size`, `max_send_message_size`, `max_concurrent_streams`, `max_header_list_size`, `initial_window_size`, `initial_conn_window_size`, `max_frame_size`, `idle_timeout_ms`, `keepalive_time_ms`, `keepalive_timeout_ms`, `write_timeout_ms`, `enable_gzip`, `enable_deflate`, `enable_zstd`, `enable_grpc_web`.
+- **`ClientOptions` fields**: `tls`, `verify_tls`, `ca_cert_path`, `client_cert_file`, `client_key_file`, `authority`, `connect_timeout_ms`, `default_timeout_ms`, `write_timeout_ms`, `max_recv_message_size`, `max_send_message_size`, `initial_window_size`, `initial_conn_window_size`, `max_frame_size`, `max_header_list_size`, `keepalive_time_ms`, `keepalive_timeout_ms`, `auto_reconnect`, `compression`, `retry_policy`, `pool_size`, `user_agent`.
+- **`CallOptions` fields**: `metadata`, `timeout_ms`, `compression`, `max_recv_size`, `max_send_size`, `cancel`, `retry_policy` (with helpers `set_header`, `append_header`, `set_bin_header`, `append_bin_header`).
 
 ### Behind an HTTP server
 
