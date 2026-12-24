@@ -33,9 +33,9 @@ service Greeter {
     let proto_src = "../../../../valk-protobuf"
     let vendor_base = "tests/vendor/github-0xlorenz-valk-protobuf"
     if fs.exists(vendor_base) {
-        let entries = fs.files_in(vendor_base, false, true, false) ! Array[String]{}
+        let entries = fs.files_in(vendor_base, false, false, true, true) ! Array[String]{}
         if entries.length > 0 {
-            proto_src = "../../vendor/github-0xlorenz-valk-protobuf/" + entries.get(0) ! ""
+            proto_src = "../../vendor/github-0xlorenz-valk-protobuf/" + (entries.get(0) ! "")
         }
     }
 
