@@ -30,7 +30,16 @@ service Greeter {
     fs.create_dir_all(tmp_dir) ! { assert(false) return }
     defer fs.delete_all(tmp_dir) _
 
-    let valk_json = "{\n    \"src\": \".\",\n    \"dependencies\": {\n        \"grpc\": {\n            \"src\": \"../../..\"\n        },\n        \"protobuf\": {\n            \"src\": \"../../../../valk-protobuf\"\n        }\n    }\n}\n"
+    let proto_src = "../../../../valk-protobuf"
+    let vendor_base = "tests/vendor/github-0xlorenz-valk-protobuf"
+    if fs.exists(vendor_base) {
+        let entries = fs.files_in(vendor_base, false, true, false) ! Array[String]{}
+        if entries.length > 0 {
+            proto_src = "../../vendor/github-0xlorenz-valk-protobuf/" + entries.get(0) ! ""
+        }
+    }
+
+    let valk_json = "{\n    \"src\": \".\",\n    \"dependencies\": {\n        \"grpc\": {\n            \"src\": \"../../..\"\n        },\n        \"protobuf\": {\n            \"src\": \"" + proto_src + "\"\n        }\n    }\n}\n"
     fs.write("%{tmp_dir}/valk.json", valk_json) ! { assert(false) return }
     fs.write("%{tmp_dir}/greeter.valk", generated) ! { assert(false) return }
 

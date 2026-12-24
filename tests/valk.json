@@ -5,7 +5,10 @@
             "src": "../"
         },
         "protobuf": {
-            "src": "../../valk-protobuf"
+            "src": "github.com/0xlorenz/valk-protobuf",
+            "version": "0.2.x",
+            "current": "0.2.5",
+            "current_hash": "600c04281be97f4b6a2069c24caf9e7caebbf7e1"
         }
     }
 }

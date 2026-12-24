@@ -28,8 +28,10 @@ jobs:
           echo "$HOME/vman/bin" >> "$GITHUB_PATH"
           echo "$HOME/.vman/bin" >> "$GITHUB_PATH"
 
-      - name: Install valk
-        run: vman use "$VALK_VERSION"
+      - name: Install valk and test dependencies
+        run: |
+          vman use "$VALK_VERSION"
+          (cd tests && vman install)
 
       - name: Lint
         run: make lint
