@@ -14,7 +14,7 @@ vman install github.com/0xlorenz/valk-grpc
 
 ## Quick start
 
-```rust
+```v
 use grpc
 
 fn main() {
@@ -47,7 +47,7 @@ fn main() {
 
 Or generate typed service interfaces and clients from `.proto` files with `valk-protoc --grpc`:
 
-```rust
+```v
 class MyGreeter is GreeterService {
     + fn say_hello(ctx: grpc.CallContext, req: HelloRequest) HelloReply !grpc.GrpcError {
         ctx.set_header("x-handler", "greeter")
@@ -80,7 +80,7 @@ let reply = stub.say_hello(HelloRequest { name: "Valk" }) ! panic(E.to_string())
 | Message framing | `encode_frame` / `decode_frame` | `encode_frame_in`, `encode_frame_into`, `decode_frame_view`, `decode_frame_into`, `FrameDecoder.next_into` |
 | Wire helpers | `format_timeout_ms` / `percent_encode` | `format_timeout_ms_in`, `percent_encode_into`, `percent_decode_into` |
 
-```rust
+```v
 srv.register_unary_into("/demo.Echo/Fast", fn(ctx: grpc.CallContext, req: &[u8], out: ByteBuffer) void !grpc.GrpcError {
     let _ = ctx
     out.write("fast:")
