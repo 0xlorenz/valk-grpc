@@ -2,7 +2,7 @@
 
 Pure-[Valk](https://valk-lang.dev) gRPC server and client over HTTP/2 — all 4 streaming modes, interceptors, retries, connection pooling, health checks, server reflection, and `valk-protobuf` stubs.
 
-**[Example](example/) · [API Reference](docs/api.md) · [Full API](docs/api-full.md)**
+**[API Reference](docs/api.md) · [Full API](docs/api-full.md)**
 
 ## Install
 
